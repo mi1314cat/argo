@@ -1,0 +1,562 @@
+#!/usr/bin/env bash
+# lib/tunnel.sh —— 隧道生命周期：start / stop / restart / domain / sync / rollback / status / health
+#
+# 一条铁律：**这里是唯一改机器状态的地方**。TUI（panel/menu.sh）只调 kctl.sh，
+# kctl.sh 只调这里，因此"终端里能做的事"和"PCC 能做的事"永远是同一份逻辑。
+
+# ------------------------------------------------------------
+# 运行态判定
+# ------------------------------------------------------------
+# tunnel_running → 1 表示"守护在跑"（不代表 cloudflared 已经连上）
+tunnel_running() {
+  local sup pid
+  sup=$(argo_supervisor)
+  case "$sup" in
+    systemd)
+      [ "$(systemctl is-active "$ARGO_UNIT" 2>/dev/null)" = "active" ] && { printf '1'; return 0; }
+      ;;
+    nohup)
+      pid=$(state_get SUPERVISOR_PID "")
+      if argo_is_uint "$pid" && [ "$pid" -gt 0 ] && kill -0 "$pid" 2>/dev/null; then
+        printf '1'; return 0
+      fi
+      if [ -f "$ARGO_PID_FILE" ]; then
+        pid=$(tr -dc '0-9' <"$ARGO_PID_FILE" 2>/dev/null)
+        if argo_is_uint "$pid" && [ "$pid" -gt 0 ] && kill -0 "$pid" 2>/dev/null; then
+          printf '1'; return 0
+        fi
+      fi
+      ;;
+  esac
+  printf '0'
+}
+
+tunnel_unit_state() {
+  local sup; sup=$(argo_supervisor)
+  if [ "$sup" = "systemd" ]; then
+    systemctl is-active "$ARGO_UNIT" 2>/dev/null || printf 'inactive'
+  else
+    if [ "$(tunnel_running)" = "1" ]; then printf 'active'; else printf 'inactive'; fi
+  fi
+}
+
+tunnel_reconnects() {
+  local sup n
+  sup=$(argo_supervisor)
+  if [ "$sup" = "systemd" ]; then
+    n=$(systemctl show -p NRestarts --value "$ARGO_UNIT" 2>/dev/null)
+    if ! argo_is_uint "$n"; then
+      n=$(systemctl show "$ARGO_UNIT" 2>/dev/null | awk -F= '$1=="NRestarts"{print $2}' | tr -d ' ')
+    fi
+    argo_is_uint "$n" && printf '%s' "$n" || printf '0'
+  else
+    n=$(state_get RECONNECTS "0"); argo_is_uint "$n" || n=0; printf '%s' "$n"
+  fi
+}
+
+tunnel_pid() {
+  local sup pid
+  sup=$(argo_supervisor)
+  if [ "$sup" = "systemd" ]; then
+    pid=$(systemctl show -p MainPID --value "$ARGO_UNIT" 2>/dev/null)
+    argo_is_uint "$pid" && printf '%s' "$pid" || printf '0'
+  else
+    pid=$(state_get CF_PID "0"); argo_is_uint "$pid" || pid=0; printf '%s' "$pid"
+  fi
+}
+
+# ------------------------------------------------------------
+# supervisor 控制
+# ------------------------------------------------------------
+sup_start() {
+  local sup
+  sup=$(argo_supervisor)
+  if [ "$sup" = "systemd" ]; then
+    argo_unit_exists || return 3     # 没有 unit = 还没 install.sh
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable "$ARGO_UNIT" >/dev/null 2>&1 || true
+    systemctl restart "$ARGO_UNIT" || return 1
+    if [ -f "/etc/systemd/system/$ARGO_HEALTH_TIMER" ] || [ -f "/etc/systemd/system/$ARGO_HEALTH_SVC" ]; then
+      systemctl enable --now "$ARGO_HEALTH_TIMER" >/dev/null 2>&1 || true
+    fi
+    return 0
+  fi
+  # nohup 等价守护
+  # 9>&- ：**必须**把 kctl 的锁 fd 关掉再 spawn。否则守护进程会继承 flock，
+  # 后续任何 sync/health 都抢不到锁（实测会卡满 20s 然后报 LOCK_BUSY）。
+  rm -f "$ARGO_STATE/STOP" 2>/dev/null || true
+  setsid nohup bash "$ARGO_CODE_DIR/lib/supervise.sh" >>"$ARGO_SUP_LOG" 2>&1 9>&- &
+  local i=0
+  while [ "$i" -lt 30 ]; do
+    sleep 0.2
+    [ "$(tunnel_running)" = "1" ] && return 0
+    i=$((i + 1))
+  done
+  return 1
+}
+
+sup_stop() {
+  local sup pid i=0
+  sup=$(argo_supervisor)
+  if [ "$sup" = "systemd" ]; then
+    systemctl stop "$ARGO_HEALTH_TIMER" >/dev/null 2>&1 || true
+    systemctl disable "$ARGO_HEALTH_TIMER" >/dev/null 2>&1 || true
+    systemctl stop "$ARGO_UNIT" >/dev/null 2>&1 || true
+    systemctl disable "$ARGO_UNIT" >/dev/null 2>&1 || true
+    return 0
+  fi
+  touch "$ARGO_STATE/STOP" 2>/dev/null || true
+  pid=$(state_get SUPERVISOR_PID "")
+  [ -z "$pid" ] && [ -f "$ARGO_PID_FILE" ] && pid=$(tr -dc '0-9' <"$ARGO_PID_FILE")
+  if argo_is_uint "${pid:-}"; then
+    kill -TERM "$pid" 2>/dev/null || true
+    while [ "$i" -lt 10 ] && kill -0 "$pid" 2>/dev/null; do sleep 1; i=$((i + 1)); done
+    kill -KILL "$pid" 2>/dev/null || true
+  fi
+  # 兜底：任何还挂着本 state 目录的 cloudflared
+  pkill -f "cloudflared .*$ARGO_STATE" 2>/dev/null || true
+  rm -f "$ARGO_PID_FILE" "$ARGO_STATE/STOP" 2>/dev/null || true
+  state_set SUPERVISOR_PID ""
+  state_set CF_PID ""
+  return 0
+}
+
+sup_restart() { sup_stop; sleep 1; sup_start; }
+
+# ------------------------------------------------------------
+# start
+# 入参全局（由 kctl.sh 设置）：ARGO_MODE ARGO_PORT ARGO_TOKEN ARGO_CREDS
+#                             ARGO_DOMAIN_ARG ARGO_TIMEOUT ARGO_PROTO ARGO_PROBE_PATH
+# 出参：ARGO_OUT_DATA
+# ------------------------------------------------------------
+tunnel_start() {
+  local mode="${ARGO_MODE:-}" port="${ARGO_PORT:-$ARGO_DEF_PORT}" timeout="${ARGO_TIMEOUT:-45}"
+  local bin sup domain="" changed=0 rc=0 started_utc
+
+  bin=$(argo_cf_bin) || {
+    last_error_set "UNSUPPORTED" "cloudflared not installed"
+    journal_add "start_failed" "UNSUPPORTED" "cloudflared not installed"
+    ARGO_OUT_DATA="{\"mode\":$(jstr "$mode"),\"running\":false,\"reason\":\"cloudflared not installed\"}"
+    return 3
+  }
+  argo_valid_port "$port" || {
+    ARGO_OUT_DATA="{\"field\":\"port\",\"value\":$(jstr "$port")}"
+    return 2
+  }
+
+  case "$mode" in
+    quick) ;;
+    named)
+      if [ -z "${ARGO_TOKEN:-}" ] && { [ -z "${ARGO_CREDS:-}" ] || [ ! -f "${ARGO_CREDS:-/nonexistent}" ]; }; then
+        ARGO_OUT_DATA="{\"field\":\"token|creds\",\"hint\":\"named 隧道需要 --token 或 --creds\"}"
+        return 2
+      fi
+      ;;
+    *) ARGO_OUT_DATA="{\"field\":\"tunnel\",\"value\":$(jstr "$mode"),\"allowed\":[\"quick\",\"named\"]}"; return 2 ;;
+  esac
+
+  sup=$(argo_supervisor)
+  if [ "$sup" = "systemd" ] && ! argo_unit_exists; then
+    ARGO_OUT_DATA="{\"supervisor\":\"systemd\",\"unit\":$(jstr "$ARGO_UNIT"),\"hint\":\"先跑 install.sh --yes 落 systemd 单元\"}"
+    return 3
+  fi
+
+  # ---- 落配置（先停旧进程，避免两个 cloudflared 抢同一个 quick 隧道）----
+  tunnel_running | grep -q 1 && sup_stop
+
+  conf_set MODE "$mode"
+  conf_set PORT "$port"
+  conf_set PROTOCOL "${ARGO_PROTO:-$ARGO_DEF_PROTOCOL}"
+  conf_set PROBE_PATH "${ARGO_PROBE_PATH:-$ARGO_DEF_PROBE_PATH}"
+  conf_set CREDS "${ARGO_CREDS:-}"
+  if [ -n "${ARGO_DOMAIN_ARG:-}" ]; then conf_set DOMAIN "$ARGO_DOMAIN_ARG"; fi
+  if [ -n "${ARGO_TOKEN:-}" ]; then
+    token_save "$ARGO_TOKEN"
+    conf_set TOKEN_STORED "1"
+  elif [ "$mode" = "quick" ]; then
+    token_clear
+    conf_set TOKEN_STORED "0"
+  fi
+
+  # 日志按大小轮转（单文件 5MB，留 1 份）
+  argo_rotate_log "$ARGO_CF_LOG" 5242880
+
+  started_utc=$(argo_utc)
+  state_set MODE "$mode"
+  state_set PORT "$port"
+  state_set SUPERVISOR "$sup"
+  state_set INTENT "running"
+  state_set STARTED_AT "$(argo_now)"
+  state_set STARTED_AT_UTC "$started_utc"
+  state_set RESTARTS_BY_US "0"
+  backoff_reset
+  last_error_clear
+  journal_add "start" "" "mode=$mode port=$port supervisor=$sup" "" "" \
+    "\"mode\":$(jstr "$mode"),\"port\":$port,\"supervisor\":$(jstr "$sup")"
+
+  sup_start || {
+    rc=$?
+    last_error_set "SUPERVISOR_FAILED" "supervisor failed to start"
+    journal_add "start_failed" "SUPERVISOR_FAILED" "supervisor failed to start (supervisor=$sup)"
+    ARGO_OUT_DATA="{\"mode\":$(jstr "$mode"),\"running\":false,\"supervisor\":$(jstr "$sup")}"
+    [ "$rc" = "3" ] && return 3
+    return 1
+  }
+
+  if [ "$mode" = "quick" ]; then
+    if domain=$(domain_wait "$timeout"); then
+      domain_record "$domain" "quick" || changed=1
+      state_set DOMAIN_AT "$(argo_utc)"
+      journal_add "domain_obtained" "OK" "quick tunnel ready" "" "$domain"
+      # 首次拿到或变更 → 立刻回写一次订阅（契约 §4.2）
+      ARGO_SYNC_QUIET=1 tunnel_sync >/dev/null 2>&1 || true
+      if ! domain_probe "$domain" "$(conf_get PROBE_PATH "$ARGO_DEF_PROBE_PATH")"; then
+        journal_add "domain_probe" "PROBE_FAILED" "probe http=${ARGO_PROBE_CODE:-000}" "" "$domain"
+      fi
+      ARGO_OUT_DATA="{\"mode\":\"quick\",\"running\":true,\"supervisor\":$(jstr "$sup"),\"domain\":$(jstr "$domain"),\"port\":$port,\"domain_changed\":$(jbool "$changed"),\"synced\":true}"
+      return 0
+    fi
+    journal_add "start_failed" "DOMAIN_TIMEOUT" "quick tunnel gave no domain in ${timeout}s"
+    last_error_set "DOMAIN_TIMEOUT" "quick tunnel gave no domain in ${timeout}s"
+    ARGO_OUT_DATA="{\"mode\":\"quick\",\"running\":true,\"supervisor\":$(jstr "$sup"),\"domain\":\"\",\"port\":$port,\"hint\":\"守护在跑，域名未出；health 定时器会继续重试\"}"
+    return 6
+  fi
+
+  # named：域名稳定，取配置值（可为空——dashboard 里配的 ingress 我们看不到）
+  domain=$(conf_get DOMAIN "")
+  if domain_valid "$domain"; then
+    domain_record "$domain" "named" || changed=1
+    journal_add "domain_obtained" "OK" "named tunnel domain from config" "" "$domain"
+    ARGO_SYNC_QUIET=1 tunnel_sync >/dev/null 2>&1 || true
+  else
+    journal_add "domain_missing" "OK" "named tunnel 域名未配置（argo.conf DOMAIN 或 --domain）"
+  fi
+  ARGO_OUT_DATA="{\"mode\":\"named\",\"running\":true,\"supervisor\":$(jstr "$sup"),\"domain\":$(jstr "$domain"),\"port\":$port,\"domain_changed\":$(jbool "$changed"),\"synced\":true}"
+  return 0
+}
+
+# ------------------------------------------------------------
+# stop / restart
+# ------------------------------------------------------------
+tunnel_stop() {
+  local pid
+  pid=$(tunnel_pid)
+  sup_stop
+  state_set INTENT "stopped"
+  state_set STOPPED_AT "$(argo_utc)"
+  journal_add "stop" "OK" "tunnel stopped"
+  ARGO_OUT_DATA="{\"running\":false,\"unit_state\":\"$(tunnel_unit_state)\",\"previous_pid\":$(jnum "${pid:-0}")}"
+  return 0
+}
+
+tunnel_restart() {
+  local mode port rc
+  mode=$(conf_get MODE "")
+  port=$(conf_get PORT "$ARGO_DEF_PORT")
+  [ -n "$mode" ] || { ARGO_OUT_DATA="{\"field\":\"mode\",\"hint\":\"从未 start 过，先 tunnel start\"}"; return 2; }
+
+  ARGO_MODE="$mode"
+  ARGO_PORT="$port"
+  ARGO_TIMEOUT="${ARGO_TIMEOUT:-45}"
+  # 复用已存凭据：token 从 0600 文件回读，creds 从 conf
+  ARGO_TOKEN="$(token_load)"
+  ARGO_CREDS="$(conf_get CREDS "")"
+  ARGO_DOMAIN_ARG=""
+  journal_add "restart" "OK" "restart requested" "" ""
+  tunnel_start
+  rc=$?
+  ARGO_OUT_DATA="${ARGO_OUT_DATA%\}},\"restarted\":true}"
+  return "$rc"
+}
+
+# ------------------------------------------------------------
+# status
+# ------------------------------------------------------------
+tunnel_status() {
+  local running unit_state mode domain age stale uptime started_at reconnects
+  local ec em et sup bin port sync_at journal_n next_retry now gen
+
+  running=$(tunnel_running)
+  unit_state=$(tunnel_unit_state)
+  mode=$(state_get MODE "$(conf_get MODE "")")
+  domain=$(domain_current_get)
+  age=$(domain_age_seconds)
+  stale=0; domain_is_stale && stale=1
+  now=$(argo_now)
+  started_at=$(state_get STARTED_AT "0"); argo_is_uint "$started_at" || started_at=0
+  if [ "$started_at" -gt 0 ] && [ "$running" = "1" ]; then uptime=$((now - started_at)); else uptime=0; fi
+  [ "$uptime" -lt 0 ] && uptime=0
+  reconnects=$(tunnel_reconnects)
+  sup=$(argo_supervisor)
+  bin=$(argo_cf_bin 2>/dev/null || printf '')
+  port=$(conf_get PORT "$ARGO_DEF_PORT")
+  ec=$(state_get LAST_ERROR_CODE ""); em=$(state_get LAST_ERROR_MESSAGE ""); et=$(state_get LAST_ERROR_TS "")
+  sync_at=$(state_get SYNC_AT "")
+  journal_n=$(journal_count)
+  next_retry=$(backoff_remaining)
+  gen=$(state_get DOMAIN_GENERATION "0"); argo_is_uint "$gen" || gen=0
+
+  ARGO_OUT_DATA=$(cat <<JSON
+{"running":$(jbool "$running"),"unit_state":$(jstr "$unit_state"),"mode":$(jstr "$mode"),"supervisor":$(jstr "$sup"),"port":$(jnum "$port"),"pid":$(jnum "$(tunnel_pid)"),"domain":$(jstr_or_null "$domain"),"domain_age_s":$(jnum "$age"),"domain_generation":$(jnum "$gen"),"stale":$(jbool "$stale"),"uptime_s":$(jnum "$uptime"),"started_at":$(jstr_or_null "$(state_get STARTED_AT_UTC "")"),"reconnects":$(jnum "$reconnects"),"next_retry_in":$(jnum "$next_retry"),"last_error":{"code":$(jstr "$ec"),"message":$(jstr "$em"),"ts":$(jstr "$et")},"last_error_message":$(jstr "$em"),"sync":{"target":$(jstr "$(conf_get SYNC_TARGET "$ARGO_DEF_SYNC_TARGET")"),"updated_at":$(jstr "$sync_at"),"domain":$(jstr_or_null "$(state_get SYNC_DOMAIN "")")},"journal_count":$(jnum "$journal_n"),"cloudflared":$(jstr_or_null "$bin"),"unit":$(jstr "$ARGO_UNIT")}
+JSON
+)
+  return 0
+}
+
+# ------------------------------------------------------------
+# domain
+# ------------------------------------------------------------
+tunnel_domain() {
+  local domain mode running unit_state age stale
+  mode=$(state_get MODE "$(conf_get MODE "")")
+  running=$(tunnel_running)
+  unit_state=$(tunnel_unit_state)
+  domain=$(domain_current_get)
+
+  # quick：记录可能为空（刚起/刚断），现场再从日志抓一次
+  if [ -z "$domain" ] && [ "$mode" = "quick" ] && [ -f "$ARGO_CF_LOG" ]; then
+    domain=$(domain_extract_quick "$ARGO_CF_LOG" 2>/dev/null || true)
+    if domain_valid "$domain"; then domain_record "$domain" "quick" >/dev/null 2>&1 || true; fi
+  fi
+  if [ -z "$domain" ] && [ "$mode" = "named" ]; then
+    domain=$(conf_get DOMAIN "")
+  fi
+
+  age=$(domain_age_seconds); stale=0; domain_is_stale && stale=1
+
+  if [ -z "$domain" ]; then
+    local why="tunnel 未运行"
+    [ "$running" = "1" ] && why="tunnel 正在跑但还没拿到域名"
+    ARGO_OUT_DATA=$(printf '{"available":false,"mode":%s,"running":%s,"reason":%s}' \
+      "$(jstr "$mode")" "$(jbool "$running")" "$(jstr "$why")")
+    return 0
+  fi
+  ARGO_OUT_DATA=$(printf '{"available":true,"domain":%s,"url":%s,"mode":%s,"running":%s,"unit_state":%s,"domain_age_s":%s,"stale":%s,"obtained_at":%s}' \
+    "$(jstr "$domain")" "$(jstr "https://$domain")" "$(jstr "$mode")" "$(jbool "$running")" \
+    "$(jstr "$unit_state")" "$(jnum "$age")" "$(jbool "$stale")" \
+    "$(jstr_or_null "$(state_get DOMAIN_AT "")")")
+  return 0
+}
+
+# ------------------------------------------------------------
+# sync：把当前域名原子回写订阅（幂等；失败回滚，绝不写坏）
+# ------------------------------------------------------------
+tunnel_sync() {
+  local domain mode changed=0 gen tmp hook target snap_core old_domain
+  domain=$(domain_current_get)
+  mode=$(state_get MODE "$(conf_get MODE "")")
+  target=$(conf_get SYNC_TARGET "$ARGO_DEF_SYNC_TARGET")
+
+  if ! domain_valid "$domain"; then
+    last_error_set "DOMAIN_UNAVAILABLE" "no valid domain to sync"
+    journal_add "sync_skipped" "DOMAIN_UNAVAILABLE" "no valid current domain"
+    ARGO_OUT_DATA="{\"synced\":false,\"reason\":\"DOMAIN_UNAVAILABLE\",\"target\":$(jstr "$target")}"
+    return 1
+  fi
+
+  mkdir -p "$ARGO_SUB_DIR" || { ARGO_OUT_DATA='{"synced":false,"reason":"STATE_DIR_UNAVAILABLE"}'; return 1; }
+
+  # 幂等判据：语义字段一致就算没变（不看时间戳，避免"永远 changed"）
+  old_domain=""
+  if [ -f "$ARGO_SUB_FILE" ]; then
+    old_domain=$(jget "$(cat "$ARGO_SUB_FILE" 2>/dev/null)" "domain")
+  fi
+  if [ "$old_domain" = "$domain" ]; then
+    # 事务补写：如果上次 sync 成功但 state 没落（崩溃恢复），这里对齐
+    state_set SYNC_DOMAIN "$domain"
+    state_set SYNC_AT "$(state_get SYNC_AT "$(argo_utc)")"
+    ARGO_OUT_DATA="{\"synced\":true,\"changed\":false,\"domain\":$(jstr "$domain"),\"mode\":$(jstr "$mode"),\"target\":$(jstr "$target"),\"path\":$(jstr "$ARGO_SUB_FILE"),\"updated_at\":$(jstr_or_null "$(state_get SYNC_AT "")")}"
+    return 0
+  fi
+
+  gen=$(state_get DOMAIN_GENERATION "0"); argo_is_uint "$gen" || gen=0
+  snap_core=$(cat <<JSON
+{"schema":1,"project":"argo","target":$(jstr "$target"),"domain":$(jstr "$domain"),"url":$(jstr "https://$domain"),"mode":$(jstr "$mode"),"port":$(jnum "$(conf_get PORT "$ARGO_DEF_PORT")"),"generation":$(jnum "$gen"),"previous_domain":$(jstr_or_null "$old_domain"),"updated_at":$(jstr "$(argo_utc)")}
+JSON
+)
+
+  # 1) 备份上一份可用快照（两份都留：.prev 与 时间戳副本）
+  if [ -f "$ARGO_SUB_FILE" ]; then
+    cp -f "$ARGO_SUB_FILE" "$ARGO_SUB_PREV" 2>/dev/null || true
+    cp -f "$ARGO_SUB_FILE" "$ARGO_SUB_DIR/argo-domain.$(date -u +%Y%m%dT%H%M%SZ).json.bak" 2>/dev/null || true
+    argo_prune_backups 5
+  fi
+
+  # 2) 原子写新快照
+  tmp="$ARGO_SUB_FILE.tmp.$$"
+  if ! printf '%s\n' "$snap_core" >"$tmp" 2>/dev/null; then
+    rm -f "$tmp" 2>/dev/null || true
+    ARGO_OUT_DATA="{\"synced\":false,\"reason\":\"WRITE_FAILED\"}"
+    return 1
+  fi
+  chmod 0640 "$tmp" 2>/dev/null || true
+  if ! mv -f "$tmp" "$ARGO_SUB_FILE"; then
+    rm -f "$tmp" 2>/dev/null || true
+    ARGO_OUT_DATA="{\"synced\":false,\"reason\":\"WRITE_FAILED\"}"
+    return 1
+  fi
+  changed=1
+
+  # 3) 外部钩子（PCC 的 share export / 内核 kctl 回写）；失败即回滚
+  hook=$(conf_get SYNC_HOOK "${ARGO_SYNC_HOOK:-}")
+  if [ -n "$hook" ]; then
+    local hcmd="${hook//\{domain\}/$domain}"
+    if ! ARGO_DOMAIN="$domain" ARGO_MODE="$mode" bash -c "$hcmd" >/dev/null 2>&1; then
+      if [ -f "$ARGO_SUB_PREV" ]; then
+        cp -f "$ARGO_SUB_PREV" "$ARGO_SUB_FILE" 2>/dev/null || true
+      else
+        rm -f "$ARGO_SUB_FILE" 2>/dev/null || true
+      fi
+      last_error_set "SYNC_HOOK_FAILED" "sync hook failed; rolled back to previous snapshot"
+      journal_add "sync_failed" "SYNC_HOOK_FAILED" "hook failed, rolled back" "" "$domain"
+      ARGO_OUT_DATA="{\"synced\":false,\"changed\":false,\"reason\":\"SYNC_HOOK_FAILED\",\"rolled_back\":true,\"domain\":$(jstr "$domain"),\"target\":$(jstr "$target")}"
+      return 1
+    fi
+  fi
+
+  state_set SYNC_DOMAIN "$domain"
+  state_set SYNC_AT "$(argo_utc)"
+  journal_add "sync" "OK" "subscription snapshot updated" "$old_domain" "$domain" \
+    "\"target\":$(jstr "$target"),\"changed\":true"
+  last_error_clear
+
+  ARGO_OUT_DATA="{\"synced\":true,\"changed\":true,\"domain\":$(jstr "$domain"),\"mode\":$(jstr "$mode"),\"target\":$(jstr "$target"),\"path\":$(jstr "$ARGO_SUB_FILE"),\"previous_domain\":$(jstr_or_null "$old_domain"),\"updated_at\":$(jstr "$(state_get SYNC_AT "")")}"
+  return 0
+}
+
+argo_prune_backups() {
+  local keep="${1:-5}"
+  ls -1t "$ARGO_SUB_DIR"/argo-domain.*.json.bak 2>/dev/null | tail -n "+$((keep + 1))" | while read -r f; do
+    rm -f "$f" 2>/dev/null || true
+  done
+}
+
+# ------------------------------------------------------------
+# rollback：回到上一份可用域名 + 订阅快照
+# ------------------------------------------------------------
+tunnel_rollback() {
+  local prev cur snap_prev=""
+  cur=$(domain_current_get)
+  prev=$(domain_prev_get)
+
+  # 回滚的前提是"确实有一份可用的上一域名"。
+  # 历史坑：DOMAIN_PREV 为空时也照样"回滚"，把 DOMAIN_CURRENT 清成空字符串——
+  # 那是破坏性的（PCC 会显示域名消失）。这里先判据，再动手。
+  if [ -f "$ARGO_SUB_PREV" ]; then
+    snap_prev=$(jget "$(cat "$ARGO_SUB_PREV" 2>/dev/null)" "domain")
+  fi
+  if ! domain_valid "$prev"; then prev="$snap_prev"; fi
+  if ! domain_valid "$prev"; then
+    journal_add "rollback_skipped" "NO_SNAPSHOT" "no previous valid domain to roll back to"
+    ARGO_OUT_DATA=$(printf '{"rolled_back":false,"reason":"NO_SNAPSHOT","current":%s}' \
+      "$(jstr_or_null "$cur")")
+    return 1
+  fi
+
+  if [ -f "$ARGO_SUB_PREV" ]; then
+    cp -f "$ARGO_SUB_PREV" "$ARGO_SUB_FILE.tmp.$$" 2>/dev/null &&
+      mv -f "$ARGO_SUB_FILE.tmp.$$" "$ARGO_SUB_FILE" 2>/dev/null || {
+        rm -f "$ARGO_SUB_FILE.tmp.$$" 2>/dev/null || true
+        ARGO_OUT_DATA='{"rolled_back":false,"reason":"WRITE_FAILED"}'
+        return 1
+      }
+  fi
+
+  state_set DOMAIN_CURRENT "$prev"
+  state_set DOMAIN_AT "$(argo_utc)"
+  state_set SYNC_DOMAIN "$prev"
+  state_set SYNC_AT "$(argo_utc)"
+  journal_add "rollback" "OK" "rolled back to previous domain snapshot" "$cur" "$prev"
+  ARGO_OUT_DATA=$(printf '{"rolled_back":true,"domain":%s,"previous":%s,"path":%s,"note":"订阅已回滚；客户端下次拉订阅即可回到可用域名"}' \
+    "$(jstr "$prev")" "$(jstr_or_null "$cur")" "$(jstr "$ARGO_SUB_FILE")")
+  return 0
+}
+
+# ------------------------------------------------------------
+# health：由 argo-health.timer 每 60s 调（也可手动）
+#   ① 守护在不在 → 不在就按退避拉起
+#   ② quick 域名变了 → journal domain_changed + sync
+#   ③ 域名探活失败 N 次 → 记 last_error、按退避重启
+# ------------------------------------------------------------
+tunnel_health() {
+  local mode running domain recorded actions="" restarted=0 changed=0
+  local probe_fail_limit="${ARGO_PROBE_FAIL_LIMIT:-3}" fails remaining
+
+  mode=$(state_get MODE "$(conf_get MODE "")")
+  [ -n "$mode" ] || { ARGO_OUT_DATA='{"skipped":true,"reason":"never started"}'; return 0; }
+  [ "$(state_get INTENT "stopped")" = "running" ] || { ARGO_OUT_DATA='{"skipped":true,"reason":"intent=stopped"}'; return 0; }
+
+  running=$(tunnel_running)
+  if [ "$running" != "1" ]; then
+    remaining=$(backoff_remaining)
+    if [ "$remaining" -gt 0 ]; then
+      journal_add "health_wait" "OK" "in backoff, ${remaining}s left"
+      ARGO_OUT_DATA="{\"running\":false,\"restarted\":false,\"backoff_remaining\":$(jnum "$remaining")}"
+      return 0
+    fi
+    local delay; delay=$(backoff_bump)
+    journal_add "health_restart" "UNIT_INACTIVE" "unit inactive → restart (backoff step ${delay}s)"
+    if sup_start; then restarted=1; actions="restarted"; fi
+  fi
+
+  if [ "$mode" = "quick" ]; then
+    domain=$(domain_extract_quick "$ARGO_CF_LOG" 2>/dev/null || true)
+    recorded=$(domain_current_get)
+    if domain_valid "$domain"; then
+      if [ "$domain" != "$recorded" ]; then
+        domain_record "$domain" "quick" || changed=1
+        backoff_reset
+        last_error_clear
+        # 域名变更 → 立即 sync（契约 §4.2 硬要求）
+        ARGO_SYNC_QUIET=1 tunnel_sync >/dev/null 2>&1 || true
+        actions="${actions:+$actions,}domain_changed+sync"
+      fi
+      if [ "$changed" != "1" ] && ! domain_probe "$domain" "$(conf_get PROBE_PATH "$ARGO_DEF_PROBE_PATH")"; then
+        fails=$(state_get PROBE_FAILS "0"); argo_is_uint "$fails" || fails=0; fails=$((fails + 1))
+        state_set PROBE_FAILS "$fails"
+        journal_add "probe_failed" "PROBE_FAILED" "http=${ARGO_PROBE_CODE:-000} (${fails}/${probe_fail_limit})" "" "$domain"
+        if [ "$fails" -ge "$probe_fail_limit" ]; then
+          last_error_set "PROBE_FAILED" "domain $domain unreachable (http=${ARGO_PROBE_CODE:-000})"
+          state_set PROBE_FAILS "0"
+          if sup_restart; then restarted=1; actions="${actions:+$actions,}probe_restart"; fi
+        fi
+      else
+        state_set PROBE_FAILS "0"
+      fi
+    else
+      journal_add "domain_missing" "DOMAIN_TIMEOUT" "no domain in log while unit active"
+      last_error_set "DOMAIN_MISSING" "quick tunnel has no domain in log"
+    fi
+  fi
+
+  domain=$(domain_current_get)
+  ARGO_OUT_DATA="{\"running\":$(jbool "$(tunnel_running)"),\"mode\":$(jstr "$mode"),\"domain\":$(jstr_or_null "$domain"),\"domain_changed\":$(jbool "$changed"),\"restarted\":$(jbool "$restarted"),\"actions\":$(jstr "$actions"),\"reconnects\":$(jnum "$(tunnel_reconnects)")}"
+  return 0
+}
+
+# ------------------------------------------------------------
+# 杂项
+# ------------------------------------------------------------
+argo_rotate_log() {
+  local file="$1" max="$2" size
+  [ -f "$file" ] || return 0
+  size=$(wc -c <"$file" 2>/dev/null | tr -d ' ')
+  argo_is_uint "$size" || return 0
+  [ "$size" -gt "$max" ] || return 0
+  mv -f "$file" "$file.1" 2>/dev/null || true
+  : >"$file"
+  return 0
+}
+
+# 卸载后不得留残余进程（契约验收第 7 条）
+argo_kill_leftovers() {
+  local n=0 p
+  for p in $(pgrep -f "cloudflared .*$ARGO_STATE" 2>/dev/null); do
+    kill -TERM "$p" 2>/dev/null && n=$((n + 1))
+  done
+  sleep 1
+  for p in $(pgrep -f "cloudflared .*$ARGO_STATE" 2>/dev/null); do
+    kill -KILL "$p" 2>/dev/null || true
+  done
+  printf '%s' "$n"
+}

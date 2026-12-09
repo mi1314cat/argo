@@ -1,0 +1,330 @@
+#!/usr/bin/env bash
+# install.sh —— 装 cloudflared + 落 systemd 单元（Restart=always / RestartSec=5）
+#
+# 用法：
+#   bash install.sh --yes                 # 非交互安装（TUI 与 PCC 都用这个）
+#   bash install.sh --yes --dry-run       # 只打印将要做什么，不写盘
+#   bash install.sh --yes --no-start      # 装代码与单元，但不启动/不 enable 隧道
+#   bash install.sh --uninstall           # 停服务、删单元、删代码（保留 /etc/argo 与状态）
+#   bash install.sh --uninstall --purge   # 连状态与订阅快照一起删
+#   bash install.sh --version 2024.12.0   # 指定 cloudflared 版本（默认 latest）
+#
+# 安装后布局：
+#   /opt/argo/{kctl.sh,lib/*,bin/argo-run,bin/cloudflared,panel/menu.sh}
+#   /etc/argo/{argo.conf,token.env(0600)}   ← token 只走 EnvironmentFile，绝不进 argv
+#   /var/lib/argo/{state.env,journal.jsonl,cloudflared.log,subscription/...}
+#   /etc/systemd/system/{argo-tunnel.service,argo-health.service,argo-health.timer}
+
+set -uo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/common.sh
+. "$SELF_DIR/lib/common.sh"
+# shellcheck source=lib/json.sh
+. "$SELF_DIR/lib/json.sh"
+# shellcheck source=lib/tunnel.sh
+. "$SELF_DIR/lib/tunnel.sh"   # 复用 argo_kill_leftovers（唯一实现，不复制粘贴）
+
+ASSUME_YES=0
+DRY_RUN=0
+DO_START=1
+UNINSTALL=0
+PURGE=0
+JSON_MODE=0
+CFD_VER="${ARGO_CFD_VERSION:-latest}"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -y|--yes) ASSUME_YES=1; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    --no-start) DO_START=0; shift ;;
+    --uninstall) UNINSTALL=1; shift ;;
+    --purge) PURGE=1; shift ;;
+    --version) CFD_VER="${2:-latest}"; shift 2 ;;
+    --json) JSON_MODE=1; shift ;;
+    -h|--help)
+      sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "install.sh: 未知参数 $1" >&2; exit "$ARGO_E_ARG" ;;
+  esac
+done
+
+say()  { printf '%s\n' "$*"; }
+step() { printf '\n== %s\n' "$*"; }
+run()  { if [ "$DRY_RUN" = "1" ]; then printf '   [dry-run] %s\n' "$*"; else printf '   + %s\n' "$*"; "$@"; fi; }
+
+need_root() {
+  [ "$(id -u)" = "0" ] && return 0
+  if [ "$DRY_RUN" = "1" ]; then say "（dry-run：非 root，跳过权限检查）"; return 0; fi
+  echo "install.sh: 需要 root（当前 uid=$(id -u)）" >&2
+  exit "$ARGO_E_UNSUPPORTED"
+}
+
+arch_slug() {
+  case "$(uname -m)" in
+    x86_64|amd64)   printf 'amd64' ;;
+    aarch64|arm64)  printf 'arm64' ;;
+    armv7l|armv7)   printf 'arm' ;;
+    armv6l|armhf)   printf 'arm' ;;
+    *) return 1 ;;
+  esac
+}
+
+cfd_url() {
+  local slug="$1"
+  if [ "$CFD_VER" = "latest" ]; then
+    printf 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-%s' "$slug"
+  else
+    printf 'https://github.com/cloudflare/cloudflared/releases/download/%s/cloudflared-linux-%s' "$CFD_VER" "$slug"
+  fi
+}
+
+# ============================================================
+# 卸载
+# ============================================================
+do_uninstall() {
+  need_root
+  step "停止并移除服务"
+  if [ "$DRY_RUN" != "1" ]; then
+    systemctl stop "$ARGO_HEALTH_TIMER" 2>/dev/null || true
+    systemctl disable "$ARGO_HEALTH_TIMER" 2>/dev/null || true
+    systemctl stop "$ARGO_HEALTH_SVC" 2>/dev/null || true
+    systemctl stop "$ARGO_UNIT" 2>/dev/null || true
+    systemctl disable "$ARGO_UNIT" 2>/dev/null || true
+    rm -f "/etc/systemd/system/$ARGO_UNIT" "/etc/systemd/system/$ARGO_HEALTH_SVC" "/etc/systemd/system/$ARGO_HEALTH_TIMER"
+    systemctl daemon-reload 2>/dev/null || true
+  else
+    say "   [dry-run] systemctl stop/disable + 删除 $ARGO_UNIT / $ARGO_HEALTH_SVC / $ARGO_HEALTH_TIMER"
+  fi
+
+  step "清理残余进程（验收第 7 条）"
+  local n=0
+  if [ "$DRY_RUN" = "1" ]; then
+    say "   [dry-run] pgrep -f 'cloudflared .*$ARGO_STATE' → TERM/KILL"
+  else
+    n=$(argo_kill_leftovers)
+    say "   TERM 了 $n 个 cloudflared 进程"
+  fi
+
+  step "删除代码"
+  if [ "$DRY_RUN" != "1" ]; then rm -rf "$ARGO_PREFIX"; else say "   [dry-run] rm -rf $ARGO_PREFIX"; fi
+
+  if [ "$PURGE" = "1" ]; then
+    step "删除状态、订阅快照与凭据（--purge）"
+    if [ "$DRY_RUN" != "1" ]; then
+      rm -rf "$ARGO_STATE"; rm -rf "$ARGO_ETC"
+    else
+      say "   [dry-run] rm -rf $ARGO_STATE $ARGO_ETC"
+    fi
+  else
+    say "   保留 $ARGO_ETC 与 $ARGO_STATE（加 --purge 才删）"
+  fi
+
+  # 验收：确认没有残余 cloudflared
+  if [ "$DRY_RUN" != "1" ]; then
+    if pgrep -f "cloudflared .*$ARGO_STATE" >/dev/null 2>&1; then
+      say "结果: FAIL（仍有残余进程）"
+      exit "$ARGO_E_INTERNAL"
+    fi
+  fi
+  say "结果: OK（已卸载，无残余进程）"
+  exit 0
+}
+
+[ "$UNINSTALL" = "1" ] && do_uninstall
+
+# ============================================================
+# 安装
+# ============================================================
+need_root
+
+if [ "$ASSUME_YES" != "1" ] && [ "$DRY_RUN" != "1" ]; then
+  printf '将安装到 %s（cloudflared %s）。继续？[y/N] ' "$ARGO_PREFIX" "$CFD_VER"
+  read -r ans
+  case "$ans" in y|Y|yes|YES) ;; *) echo "已取消"; exit 0 ;; esac
+fi
+
+step "1/6 环境检查"
+slug=$(arch_slug) || { echo "不支持的架构: $(uname -m)" >&2; exit "$ARGO_E_UNSUPPORTED"; }
+say "   架构: $(uname -m) → cloudflared-linux-$slug"
+say "   代码源: $SELF_DIR"
+say "   安装根: $ARGO_PREFIX"
+say "   配置:   $ARGO_ETC"
+say "   状态:   $ARGO_STATE"
+if argo_systemd_ok; then say "   supervisor: systemd"; else say "   supervisor: nohup（未检测到运行中的 systemd，等价守护）"; fi
+command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || {
+  echo "需要 curl 或 wget" >&2; exit "$ARGO_E_UNSUPPORTED"; }
+
+step "2/6 安装 cloudflared 到 $ARGO_PREFIX/bin"
+tmpbin=""
+if [ "$DRY_RUN" != "1" ]; then
+  mkdir -p "$ARGO_PREFIX/bin" "$ARGO_PREFIX/lib" "$ARGO_PREFIX/panel" || exit "$ARGO_E_INTERNAL"
+  url=$(cfd_url "$slug")
+  tmpbin="$ARGO_PREFIX/bin/.cloudflared.$$"
+  say "   下载 $url"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --max-time 180 -o "$tmpbin" "$url" || { rm -f "$tmpbin"; echo "下载失败" >&2; exit "$ARGO_E_INTERNAL"; }
+  else
+    wget -qO "$tmpbin" "$url" || { rm -f "$tmpbin"; echo "下载失败" >&2; exit "$ARGO_E_INTERNAL"; }
+  fi
+  chmod 0755 "$tmpbin"
+  if ! "$tmpbin" --version >/dev/null 2>&1; then
+    rm -f "$tmpbin"; echo "下载的 cloudflared 无法执行（架构/网络代理？）" >&2; exit "$ARGO_E_UNSUPPORTED"
+  fi
+  mv -f "$tmpbin" "$ARGO_PREFIX/bin/cloudflared"
+  say "   已安装: $("$ARGO_PREFIX/bin/cloudflared" --version 2>/dev/null | head -n1)"
+else
+  say "   [dry-run] 下载 $(cfd_url "$slug") → $ARGO_PREFIX/bin/cloudflared"
+fi
+
+step "3/6 铺代码（kctl.sh / lib / panel / run 包装）"
+for f in kctl.sh install.sh; do
+  run install -m 0755 "$SELF_DIR/$f" "$ARGO_PREFIX/$f"
+done
+for f in "$SELF_DIR"/lib/*.sh; do
+  run install -m 0644 "$f" "$ARGO_PREFIX/lib/$(basename "$f")"
+done
+run install -m 0755 "$SELF_DIR/panel/menu.sh" "$ARGO_PREFIX/panel/menu.sh"
+# 唯一构造 cloudflared 命令行的入口：systemd 的 ExecStart 指向它（静态单元，切模式不重写）
+run install -m 0755 "$SELF_DIR/lib/run.sh" "$ARGO_PREFIX/bin/argo-run"
+# 终端面板快捷方式（可选，失败不影响）
+run ln -sf "$ARGO_PREFIX/kctl.sh" /usr/local/bin/argo-kctl
+run ln -sf "$ARGO_PREFIX/panel/menu.sh" /usr/local/bin/argo
+
+step "4/6 写配置与目录"
+if [ "$DRY_RUN" != "1" ]; then
+  mkdir -p "$ARGO_ETC" "$ARGO_STATE/subscription" || exit "$ARGO_E_INTERNAL"
+  chmod 0750 "$ARGO_ETC" "$ARGO_STATE"
+  if [ ! -f "$ARGO_CONF" ]; then
+    cat >"$ARGO_CONF" <<'CONF'
+# Argo 运行配置（kctl.sh / argo-run 读取；改完 systemctl restart argo-tunnel 或 kctl tunnel restart）
+MODE=
+PORT=8080
+PROTOCOL=http2
+PROBE_PATH=/
+DOMAIN=
+CREDS=
+SYNC_TARGET=pcc-subscription
+# SYNC_HOOK：域名变更后额外执行的命令（可含 {domain} 占位符），例如 PCC 内核的 share 重生成
+SYNC_HOOK=
+CONF
+    chmod 0640 "$ARGO_CONF"
+    say "   写入 $ARGO_CONF"
+  else
+    say "   保留已有 $ARGO_CONF"
+  fi
+  # token 文件永不预置内容，只保证权限位
+  : >"$ARGO_TOKEN_ENV"
+  chmod 0600 "$ARGO_TOKEN_ENV"
+else
+  say "   [dry-run] mkdir -p $ARGO_ETC $ARGO_STATE/subscription; 写 $ARGO_CONF; touch $ARGO_TOKEN_ENV(0600)"
+fi
+
+step "5/6 落 systemd 单元（Restart=always / RestartSec=5）"
+unit_tunnel=$(cat <<UNIT
+[Unit]
+Description=Argo Tunnel (cloudflared) — managed by kctl.sh
+Documentation=file://$ARGO_PREFIX/docs/PCC-INTEGRATION.md
+After=network-online.target
+Wants=network-online.target
+# 永不因为"重启太频繁"被 systemd 放弃（0 = 不限制）
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# token 只从这里进环境变量，不进 argv / 不进 unit 文件内容
+EnvironmentFile=-$ARGO_TOKEN_ENV
+ExecStart=$ARGO_PREFIX/bin/argo-run
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=20
+StandardOutput=append:$ARGO_CF_LOG
+StandardError=append:$ARGO_CF_LOG
+# 只保留最小权限集
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=read-only
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+)
+
+unit_health_svc=$(cat <<UNIT
+[Unit]
+Description=Argo tunnel health check (domain change → journal → sync)
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+EnvironmentFile=-$ARGO_TOKEN_ENV
+ExecStart=$ARGO_PREFIX/kctl.sh health --json
+TimeoutStartSec=120
+UNIT
+)
+
+unit_health_timer=$(cat <<UNIT
+[Unit]
+Description=Run Argo health check every 60s
+
+[Timer]
+OnBootSec=30
+OnUnitActiveSec=60
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
+UNIT
+)
+
+if [ "$DRY_RUN" != "1" ]; then
+  printf '%s\n' "$unit_tunnel"     >"/etc/systemd/system/$ARGO_UNIT"
+  printf '%s\n' "$unit_health_svc" >"/etc/systemd/system/$ARGO_HEALTH_SVC"
+  printf '%s\n' "$unit_health_timer" >"/etc/systemd/system/$ARGO_HEALTH_TIMER"
+  chmod 0644 "/etc/systemd/system/$ARGO_UNIT" "/etc/systemd/system/$ARGO_HEALTH_SVC" "/etc/systemd/system/$ARGO_HEALTH_TIMER"
+  say "   写入 /etc/systemd/system/{$ARGO_UNIT,$ARGO_HEALTH_SVC,$ARGO_HEALTH_TIMER}"
+  if argo_systemd_ok; then
+    systemctl daemon-reload || say "   warning: daemon-reload 失败"
+    # health 定时器常开：隧道没在跑时它什么也不做（INTENT!=running 直接跳过）
+    systemctl enable --now "$ARGO_HEALTH_TIMER" 2>/dev/null || say "   warning: enable $ARGO_HEALTH_TIMER 失败"
+    say "   已启用 $ARGO_HEALTH_TIMER（60s 一次）"
+  else
+    say "   未检测到运行中的 systemd：单元已写好，稍后 systemd 起来会生效"
+  fi
+else
+  say "   [dry-run] 写 unit 到 /etc/systemd/system/，daemon-reload，enable $ARGO_HEALTH_TIMER"
+fi
+
+step "6/6 自检"
+if [ "$DRY_RUN" != "1" ]; then
+  # 自检只读，不启动隧道
+  "$ARGO_PREFIX/bin/argo-run" >/dev/null 2>&1
+  rc=$?
+  case "$rc" in
+    2) say "   argo-run: 尚未配置 MODE（正常，等 kctl tunnel start）" ;;
+    3) say "   argo-run: cloudflared 不可用 —— 安装可能失败" ;;
+    0|*) say "   argo-run: 就绪" ;;
+  esac
+  ARGO_CONF="$ARGO_CONF" ARGO_STATE_DIR="$ARGO_STATE" ARGO_ETC_DIR="$ARGO_ETC" \
+    "$ARGO_PREFIX/kctl.sh" capabilities --json >/dev/null 2>&1 && say "   capabilities: OK" || say "   capabilities: 异常"
+else
+  say "   [dry-run] 跳过"
+fi
+
+if [ "$DO_START" = "1" ] && [ "$DRY_RUN" != "1" ]; then
+  # 注意：这里**不**自动选择隧道方式/不自动启动隧道（避免装完就占用临时隧道配额）。
+  # 但把 intent 记录为 stopped，保证 health 定时器不会莫名拉起。
+  ARGO_STATE_DIR="$ARGO_STATE" "$ARGO_PREFIX/kctl.sh" status --json >/dev/null 2>&1 || true
+fi
+
+step "完成"
+say "  机器接口: $ARGO_PREFIX/kctl.sh status --json"
+say "  终端面板: $ARGO_PREFIX/panel/menu.sh   （或 argo 命令）"
+say "  下一步  : kctl.sh tunnel start --tunnel quick --json"
+
+if [ "$JSON_MODE" = "1" ]; then
+  emit_ok "OK" "installed" "{\"prefix\":$(jstr "$ARGO_PREFIX"),\"state\":$(jstr "$ARGO_STATE"),\"etc\":$(jstr "$ARGO_ETC"),\"unit\":$(jstr "$ARGO_UNIT"),\"cloudflared\":$(jstr "$CFD_VER"),\"dry_run\":$(jbool "$DRY_RUN")}"
+fi
+exit 0

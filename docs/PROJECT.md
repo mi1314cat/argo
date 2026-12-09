@@ -1,0 +1,122 @@
+# Argo 项目（`argo`）：它是什么
+
+> 一句话：**把 cloudflared 隧道做成"机器上的一个事实"**——有守护、有状态、有 journal、
+> 域名变了会自己回写订阅；终端里用菜单、PCC 里用面板，走的是**同一份 `kctl.sh`**。
+
+- 仓库：`https://github.com/mi1314cat/argo`（新项目，第六个）
+- 接口规范：`handoff/design-2026-12-09/ARGO-NEW-PROJECT-CONTRACT.md`
+- 调研依据：`handoff/design-2026-12-09/ARGO-AND-PRESET-RESEARCH.md`
+- 生态位置：`pcc/proxy-control-center/docs/ECOSYSTEM.md`（**PCC 之下、机器之上**）
+
+## 1. 边界（和四个内核、和 PCC 的分工）
+
+```
+                 ┌──────────────────────────────┐
+                 │  PCC（proxy-control-center） │  开关 / 展示 / 订阅链路
+                 └──────────────┬───────────────┘
+                                │ kctl.sh <cmd> --json（schema 1）
+                 ┌──────────────▼───────────────┐
+                 │  argo（本项目）               │  cloudflared 生命周期 + 域名回写
+                 │  kctl.sh ← 唯一机器接口       │
+                 └──────────────┬───────────────┘
+                                │ systemd / 等价守护
+                    cloudflared（quick | named）→ Cloudflare 边缘
+```
+
+**argo 负责**：cloudflared 的安装、起停、守护、重连、退避、域名获取与**变更回写**、状态与 journal。
+**argo 不负责**：协议节点生成（xray/mihomo/sing-box/hysteria2 的事）、订阅文件本身的编码格式
+（只把"当前域名"这个事实原子地交出去）、PCC 的 UI。
+
+这条边界是 PCC `ARCHITECTURE.md` 铁律 1/2 的直接推论：**节点与订阅的真源只有一个**，
+argo 只贡献"域名"这一个字段，绝不自己造第二份节点配置。
+
+## 2. 两种入口，一份逻辑
+
+| 入口 | 文件 | 谁用 | 实现方式 |
+|---|---|---|---|
+| 机器接口 | `kctl.sh` | PCC / 脚本 / CI | 每次输出**一行** JSON，退出码可编程 |
+| 终端面板 | `panel/menu.sh` | 人 | **只**调 `kctl.sh --json`，自己不做任何业务判断 |
+
+因此任何"面板里能做的事"，PCC 用同一条命令都能做；反之亦然。面板没有特权路径，
+也不允许直接读写 `/var/lib/argo/*`（这条在 `docs/MAINTAINER.md` 里是硬规矩）。
+
+## 3. 两种隧道，三个参数组合
+
+| 方式 | 命令 | 域名 | 需要凭据 | 官方定位 |
+|---|---|---|---|---|
+| `quick` | `cloudflared tunnel --url http://127.0.0.1:PORT` | **每次重建都变**（`*.trycloudflare.com`） | 无 | 官方明说"仅测试/无可用性保证/200 并发 429" |
+| `named` + token | `cloudflared tunnel run`（`TUNNEL_TOKEN` 走环境变量） | 固定 | Cloudflare 面板复制的 token | 生产推荐 |
+| `named` + creds | `cloudflared tunnel --credentials-file X run <uuid>` | 固定 | `cloudflared login` 产出的 creds JSON | 等价，适合离线签发 |
+
+产品默认值：**推荐 named，quick 作为"没有域名时的应急档"**（PCC 侧 UI 必须把 quick 的限制
+写在明面上，见 `docs/PCC-INTEGRATION.md` §6）。
+
+## 4. 目录与落点
+
+```
+/opt/argo/                     ← 代码（install.sh 铺）
+├── kctl.sh                    ← 唯一机器接口
+├── lib/{common,json,state,domain,tunnel,supervise,run}.sh
+├── bin/{cloudflared,argo-run} ← argo-run 是**唯一**构造 cloudflared 命令行的位置
+└── panel/menu.sh
+/etc/argo/argo.conf            ← 模式/端口/域名/同步钩子（0640）
+/etc/argo/token.env            ← TUNNEL_TOKEN（0600；从不进 argv、不进 unit 文件）
+/var/lib/argo/
+├── state.env                  ← running/域名/uptime/重连次数…（status 的事实来源）
+├── journal.jsonl              ← 事件流（默认留 200 条）
+├── cloudflared.log            ← 进程输出（5MB 轮转）
+├── subscription/argo-domain.json(+.prev/时间戳备份)
+└── backoff.env                ← 指数退避游标
+/etc/systemd/system/argo-tunnel.service     ← Restart=always, RestartSec=5
+/etc/systemd/system/argo-health.{service,timer}  ← 60s 一次域名/探活巡检
+```
+
+## 5. 保活状态机（用户最在意的部分）
+
+```
+                 ┌──────────────────────────── 进程层 ────────────────────────────┐
+  start ──► [RUNNING] ──(cloudflared 退出)──► systemd Restart=always/RestartSec=5
+                 │                                   │（无 systemd 时为 supervise.sh，等价语义）
+                 │                                   └──► 每次拉起 reconnects+1，journal 记 tunnel_exit
+                 │
+                 └────── 域名层（argo-health.timer，60s）──────────────────────────
+   [DOMAIN OK] ──(日志里出现新域名)──► [DOMAIN CHANGED] ──► journal domain_changed ──► tunnel sync
+        │                                                                              │
+        │                                                       sync 失败 ──► 回滚 .prev
+        └──(HTTPS 探活连续 N 次失败)──► [DEGRADED] ──► last_error 记录 ──► 重启（带退避）
+
+  退避：60s → 120s → 240s → 480s → 600s（封顶），拿到域名即归零
+```
+
+三条硬保证：
+
+1. **不会没人管**：进程守护在 systemd（或等价守护循环），不是 cron、不是 `nohup` 裸跑；
+2. **不会静默失效**：域名一变就写 journal 并自动 `sync`；`status` 给 `stale` 和 `domain_age_s`；
+3. **不会写坏订阅**：`sync` 是"备份 → 原子写 → 钩子 → 失败恢复上一份"，永远留一份 `.prev`。
+
+## 6. 命令面（详见 `docs/PCC-INTEGRATION.md`）
+
+```
+kctl.sh version --json
+kctl.sh capabilities --json
+kctl.sh status --json
+kctl.sh tunnel start [--tunnel quick|named] [--token T|--creds P] [--domain D] [--port N] [--timeout S] --json
+kctl.sh tunnel stop|restart|domain|sync|rollback --json
+kctl.sh journal [--limit N] --json
+kctl.sh health --json          # 供 argo-health.timer 调用
+```
+
+退出码：`0` 成功 / `1` 内部错 / `2` 参数错 / `3` 不支持 / `6` 超时。
+
+## 7. 非目标（明确不做）
+
+- 不做第二个节点配置真源：不生成 `xr.json`/`sb.json`/订阅正文；
+- 不接管协议探测与优选 IP（那是内核与 `xcf` 类工具的事）；
+- 不在 PCC 内起 cloudflared（PCC 重启不能连带隧道一起死）；
+- 不用 cron 保活（历史证明 `@reboot` + 重跑脚本会漏掉"域名变了但订阅没刷新"这一段）。
+
+## 8. 与历史脚本的关系
+
+`One-click-script/argo` 下四种方案（token / 文件模式 / 临时隧道 / 无交互分支）的经验与本项目的取舍，
+见 `handoff/design-2026-12-09/ARGO-PROJECT.md` 的"历史方案对照表"。一句话总结：
+**保留"能跑起来"的部分（三档模式、systemd 单元、域名抓取），丢掉"重跑脚本才能刷新域名"的结构性缺陷。**
