@@ -125,7 +125,7 @@ bash install.sh --yes --dry-run
 
 ## 6. 发布
 
-1. `git commit`（**不要**提交 `/etc/argo/token.env`、`/var/lib/argo/*`、任何真实域名/token）；
+1. 提交前确认没有把 `/etc/argo/token.env`、`/var/lib/argo/*` 或任何运行期凭据带进仓库；
 2. 推 `main`；
 3. PCC 侧 `bash scripts/sync_vendor_kctl.sh` —— argo 的 vendor 是**整目录**（`kctl.sh` + `lib/`），
    只同步 `kctl.sh` 会因为缺 lib 直接跑不起来；
