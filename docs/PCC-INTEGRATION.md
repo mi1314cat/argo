@@ -201,3 +201,19 @@ argo 的默认动作：**不自动启动 quick**（装完是 `intent=stopped`，
 3. PCC 加 `manifests/projects/argo.json`、`PROBES`、MCP 工具；
 4. 目标机跑一次 `bash install.sh --yes`（装 cloudflared + 落 unit）；
 5. 面板点"启动命名隧道" → 看 `status.domain` → 确认订阅刷新。
+
+## SYNC_HOOK 落点（已拍板：R5）
+
+**默认走文件，hook 可选**：
+
+1. 默认：`tunnel sync` 原子写 `/var/lib/argo/subscription/argo-domain.json`
+   （`{"domain": "...", "tunnel": "quick|named", "ts": ..., "prev": "..."}`）；
+   消费方（PCC 或内核同步脚本）读这个文件即可，**argo 不依赖 PCC 内部实现**；
+2. 可选：`SYNC_HOOK=/path/to/cmd`（环境变量或 `/etc/argo/argo.env`）——存在时先写文件、再执行 hook，
+    hook 失败按"sync 失败"处理并回滚到 `.prev`；
+3. 幂等：同一域名重复 sync → `changed:false`，不写文件、不调 hook。
+
+## 部署注意（R6）
+
+PCC 分发本项目时 **必须整目录同步**（`kctl.sh` 依赖 `lib/*.sh`），不能只拷单文件；
+与四个内核的 `vendor/kctl/<project>/` 不同，这里是 `vendor/argo/`（整目录）。
