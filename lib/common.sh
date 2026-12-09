@@ -8,7 +8,7 @@
 
 ARGO_PROJECT="argo"
 ARGO_SCHEMA=1
-ARGO_VERSION="0.1.0"
+ARGO_VERSION="0.2.0"
 
 # ---- 退出码（契约 §2） ----
 ARGO_E_OK=0
@@ -45,6 +45,10 @@ ARGO_SUB_DIR="$ARGO_STATE/subscription"
 ARGO_SUB_FILE="$ARGO_SUB_DIR/argo-domain.json"
 ARGO_SUB_PREV="$ARGO_SUB_DIR/argo-domain.json.prev"
 
+# ---- 入口层：内核入站（origin）与节点回写 ----
+ARGO_ATTACH_FILE="$ARGO_STATE/attachments.list"
+# 附件表：node<TAB>project<TAB>server<TAB>sni<TAB>port<TAB>synced_domain（每行一个已挂载节点）
+
 ARGO_JOURNAL_KEEP="${ARGO_JOURNAL_KEEP:-200}"
 
 # ---- 运行时默认值（可被 argo.conf 覆盖） ----
@@ -52,12 +56,18 @@ ARGO_DEF_PORT="8080"
 ARGO_DEF_PROTOCOL="http2"
 ARGO_DEF_PROBE_PATH="/"
 ARGO_DEF_SYNC_TARGET="pcc-subscription"
+# origin = 内核入站（cloudflared 要连的本地 HTTP/WS 服务）
+ARGO_DEF_ORIGIN_PROTO="http"
+ARGO_DEF_ORIGIN_HOST="127.0.0.1"
+ARGO_DEF_ATTACH_PORT="443"
+# 内核 set-endpoint 契约调用的超时（秒）
+ARGO_KERNEL_TIMEOUT="${ARGO_KERNEL_TIMEOUT:-20}"
 
 export ARGO_PROJECT ARGO_SCHEMA ARGO_VERSION ARGO_PREFIX ARGO_ETC ARGO_STATE \
        ARGO_CONF ARGO_TOKEN_ENV ARGO_UNIT ARGO_HEALTH_SVC ARGO_HEALTH_TIMER \
        ARGO_STATE_FILE ARGO_BACKOFF_FILE ARGO_JOURNAL ARGO_CF_LOG ARGO_SUP_LOG \
        ARGO_PID_FILE ARGO_LOCK_FILE ARGO_SUB_DIR ARGO_SUB_FILE ARGO_SUB_PREV \
-       ARGO_JOURNAL_KEEP
+       ARGO_ATTACH_FILE ARGO_JOURNAL_KEEP ARGO_KERNEL_TIMEOUT
 
 # ============================================================
 # 目录

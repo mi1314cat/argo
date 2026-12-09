@@ -7,6 +7,15 @@
 #   * token 只从 $ARGO_TOKEN_ENV(0600) 读入环境变量 TUNNEL_TOKEN，**从不进 argv**，
 #     避免 `ps aux` / `systemctl cat` 泄露（历史 token_panel.sh 的缺陷）。
 #
+# origin（入口层的关键）：
+#   内核在自己的机器上起一个**本地 HTTP/WS 入站**（只监听 127.0.0.1），
+#   Argo 把 `http://127.0.0.1:<origin-port>` 挂到 Cloudflare 域名上。
+#   ORIGIN_PORT / ORIGIN_PROTO / ORIGIN_HOST 三个键来自 argo.conf：
+#     * quick：`--url <origin>`（临时隧道本来就只有 --url 一个入口）
+#     * named：显式给过 --origin-port（ORIGIN_EXPLICIT=1）时也加 `--url <origin>`，
+#       用本地 ingress 覆盖 dashboard 里的远端 ingress；
+#       没显式给过就保持原样（完全走 Cloudflare 侧 ingress 配置，行为不变）。
+#
 # 环境变量：
 #   ARGO_DRY_RUN=1  只打印将要执行的命令（不 exec，用于安装自检与验收）
 
@@ -22,6 +31,11 @@ PROTO="$(conf_get PROTOCOL "$ARGO_DEF_PROTOCOL")"
 CREDS="$(conf_get CREDS "")"
 PROBE_PATH="$(conf_get PROBE_PATH "$ARGO_DEF_PROBE_PATH")"
 
+ORIGIN_PORT="$(conf_get ORIGIN_PORT "$PORT")"
+ORIGIN_PROTO="$(conf_get ORIGIN_PROTO "$ARGO_DEF_ORIGIN_PROTO")"
+ORIGIN_HOST="$(conf_get ORIGIN_HOST "$ARGO_DEF_ORIGIN_HOST")"
+ORIGIN_EXPLICIT="$(conf_get ORIGIN_EXPLICIT "0")"
+
 BIN="$(argo_cf_bin)" || {
   echo "argo-run: cloudflared not installed (run install.sh)" >&2
   exit 3
@@ -30,12 +44,27 @@ BIN="$(argo_cf_bin)" || {
 args=(tunnel --no-autoupdate)
 export TUNNEL_ORIGIN_CERT="${TUNNEL_ORIGIN_CERT:-$ARGO_ETC/cert.pem}"
 
+# origin URL：IPv6 字面量要加方括号，否则 `http://::1:8080` 解析不了
+argo_valid_port "$ORIGIN_PORT" || { echo "argo-run: invalid ORIGIN_PORT '$ORIGIN_PORT'" >&2; exit 2; }
+case "$ORIGIN_PROTO" in
+  http|https) ;;
+  *) echo "argo-run: ORIGIN_PROTO must be http|https (got '$ORIGIN_PROTO')" >&2; exit 2 ;;
+esac
+case "$ORIGIN_HOST" in
+  *:*) ORIGIN_URL="${ORIGIN_PROTO}://[${ORIGIN_HOST}]:${ORIGIN_PORT}" ;;
+  *)   ORIGIN_URL="${ORIGIN_PROTO}://${ORIGIN_HOST}:${ORIGIN_PORT}" ;;
+esac
+
 case "$MODE" in
   quick)
     argo_valid_port "$PORT" || { echo "argo-run: invalid PORT '$PORT'" >&2; exit 2; }
-    args+=(--url "http://127.0.0.1:$PORT" --protocol "$PROTO" --loglevel info)
+    args+=(--url "$ORIGIN_URL" --protocol "$PROTO" --loglevel info)
     ;;
   named)
+    # 显式指定过 origin 才加 --url；否则行为与旧版完全一致（走 dashboard ingress）
+    if [ "$ORIGIN_EXPLICIT" = "1" ]; then
+      args+=(--url "$ORIGIN_URL")
+    fi
     if [ -n "$CREDS" ] && [ -f "$CREDS" ]; then
       # 文件模式：credentials JSON 的文件名即 tunnel UUID
       tid="$(basename "$CREDS" .json)"
@@ -56,6 +85,7 @@ esac
 if [ "${ARGO_DRY_RUN:-0}" = "1" ]; then
   # 只暴露"有无 token"，绝不打印 token 本身
   printf 'MODE=%s PORT=%s PROTO=%s CREDS=%s PROBE=%s\n' "$MODE" "$PORT" "$PROTO" "${CREDS:-none}" "$PROBE_PATH"
+  printf 'ORIGIN=%s EXPLICIT=%s\n' "$ORIGIN_URL" "$ORIGIN_EXPLICIT"
   printf 'CMD: %s' "$BIN"
   printf ' %q' "${args[@]}"
   printf '\n'

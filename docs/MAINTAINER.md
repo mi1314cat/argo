@@ -12,11 +12,13 @@
 | `lib/state.sh` | journal、退避、域名记录（current/prev/last_good） | 中 |
 | `lib/domain.sh` | 从日志抓域名、格式校验、HTTPS 探活 | 中：日志格式变化只影响这里 |
 | `lib/tunnel.sh` | 生命周期全部实现（start/stop/restart/domain/sync/rollback/status/health） | 高 |
+| `lib/kernel.sh` | 内核回写适配器：kctl 定位、能力探测、set-endpoint 契约调用、attachments 表、sync 逐节点回写 | 高：唯一会碰内核的代码 |
 | `lib/run.sh` | **唯一**构造 cloudflared 命令行的地方（systemd/supervise 都调它） | 高 |
 | `lib/supervise.sh` | 无 systemd 时的等价守护（指数退避、reconnects 计数） | 中 |
 | `install.sh` | 装二进制、铺代码、写 unit、卸载 | 高 |
 | `panel/menu.sh` | 终端面板（只调 kctl） | 低 |
 | `tests/smoke.sh` | 离线自检（假 cloudflared，不联网、不 root） | —— |
+| `tests/origin-attach.sh` | 离线自检（假 cloudflared + 假内核 kctl，验 origin/attach/sync 回写） | —— |
 
 ## 2. 四条不能破的规矩
 
@@ -28,6 +30,10 @@
 3. **`--json` 模式 stdout 只能有一行**：任何调试输出必须走 stderr 或 `$ARGO_STATE/kctl.log`。
    验收方式：`kctl.sh 某命令 --json | wc -l` 必须是 1。
 4. **失败要留退路**：`sync` 必须"备份→原子写→钩子→失败恢复"，`start` 失败必须保留上一份可用域名。
+5. **Argo 不许直接改内核配置**：节点地址只能通过契约命令
+   `<kernel>/kctl.sh server node set-endpoint --name N --server D --sni D --port P --json` 交给内核去改；
+   内核没声明能力就返回 `UNSUPPORTED(3)`，**不写内核文件、不伪造成功**。
+   （Argo 只记 `attachments.list`：我请求过哪些节点、上次同步到哪个域名。）
 
 ## 3. 常见改动怎么做
 
@@ -54,12 +60,31 @@
 - `Restart=always` + `RestartSec=5` + `StartLimitIntervalSec=0`（否则连续重启 5 次会被 systemd 放弃）；
 - 无 systemd（Alpine/容器）时走 `lib/supervise.sh`：语义对齐（退出即拉起、快速失败退避、计数 reconnects）。
 
-### 3.4 改退避参数
+### 3.4 改内核回写契约（attach / sync 链路）
+
+- 适配器在 `lib/kernel.sh`；`kctl.sh tunnel attach` 只做参数校验，然后 `tunnel_attach`：
+  1. `kernel_kctl_find <project>`：`ARGO_KERNEL_KCTL` → `ARGO_KERNEL_KCTL_<PROJECT>` →
+     `$ARGO_KERNEL_DIR/<project>/kctl.sh` → `/opt/<project>/kctl.sh` → 仓库同级；
+  2. `kernel_probe_set_endpoint`：调内核 `capabilities --json`，只有声明
+     `commands["server.node.set-endpoint"].supported=true` 才继续；**明确不支持/未声明就直接
+     返回 3，不调用**（避免对内核产生盲写）；
+  3. `kernel_set_endpoint`：`server node set-endpoint --name ... --sni ... --port ... --json`，
+     超时 `ARGO_KERNEL_TIMEOUT`（默认 20s）。
+- `attachments.list`（`$ARGO_STATE/attachments.list`）每行 6 个 TAB 字段：
+  `node project server sni port synced_domain`。`synced_domain` 是幂等键——等于当前域名就不重复调。
+- `attach_sync_pending` 在 `tunnel_sync` 的**最前面**跑（节点→快照→hook）：任一节点失败，
+  快照不推进、已改成功的节点**回退到上一个域名**，并且：
+    * 回退成功必须 `attach_mark_synced` 把记录也退回旧域名，否则下次 sync 会误判"已同步"而跳过；
+    * 写 journal `sync_failed`（含 node/project/server/reason）+ `SYNC_FAILED=1`；
+    * `status.stale` 把 `SYNC_FAILED` 也算进去，PCC 才看得见。
+- 改完必须跑 `bash tests/origin-attach.sh`：它用假内核记录 argv，能证明"调了什么、没调什么"。
+
+### 3.5 改退避参数
 
 `lib/state.sh` 的 `backoff_bump`：默认 60→120→240→480→600（`ARGO_BACKOFF_MAX` 可覆盖），
 拿到域名即 `backoff_reset`。`supervise.sh` 里另有一套 5→300 的快速失败退避（进程层），两者互不干扰。
 
-### 3.5 删除/卸载
+### 3.6 删除/卸载
 
 `install.sh --uninstall`（保留 `/etc/argo` 与状态）与 `--purge`（全删）。
 卸载后必须 `pgrep -af cloudflared` 为空——`argo_kill_leftovers` 兜底，但**别用 `pkill cloudflared`
@@ -76,16 +101,21 @@
 | journal 无限长 | 磁盘涨、`journal --limit` 变慢 | `journal_rotate` 每次 append 后裁剪到 `ARGO_JOURNAL_KEEP`（默认 200） |
 | `systemctl` 存在但没有 systemd | 单元写完不生效 | `argo_systemd_ok` 用 `systemctl show-environment` 探 bus，不可达就退化为 nohup 守护 |
 | quick 端口写死 | 多实例互踩 | 端口来自 `--port` / `argo.conf PORT`，`/etc/argo` 与 `/var/lib/argo` 都可被 `ARGO_ETC_DIR`/`ARGO_STATE_DIR` 覆盖 |
+| 回写失败后"已改节点"没退回 | 一半节点新域名、一半旧域名，客户端部分不通 | `attach_sync_pending` 失败时对已成功节点调 `set-endpoint` 回上一个域名 |
+| 回退没更新 attachments | 下次 sync 以为该节点已是新域名而跳过，永久不一致 | 回退成功后必须 `attach_mark_synced`（这里踩过） |
+| 先写快照再回写节点 | 节点失败时订阅已推进，客户端拿到坏域名 | 顺序固定：节点 → 快照 → hook；失败时快照停在上一个域名 |
+| attach 当成"直接改内核配置" | 两个真源、内核重载后被覆盖 | 只调契约命令；失败如实 `UNSUPPORTED(3)`，附件表只记请求 |
 
 ## 5. 测试
 
 ```bash
 # 离线（不需要 root、不需要 cloudflared、不联网）
 bash tests/smoke.sh
+bash tests/origin-attach.sh      # origin 参数 + attach 契约 + sync 逐节点回写 + 失败保 .prev
 
 # 语法/静态检查
 for f in kctl.sh install.sh panel/menu.sh lib/*.sh tests/*.sh; do bash -n "$f"; done
-shellcheck -S error kctl.sh install.sh panel/menu.sh lib/*.sh
+shellcheck -S error kctl.sh install.sh panel/menu.sh lib/*.sh tests/*.sh
 
 # 安装演练（不落盘、不起服务）
 bash install.sh --yes --dry-run

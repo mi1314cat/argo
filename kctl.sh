@@ -27,6 +27,8 @@ SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SELF_DIR/lib/domain.sh"
 # shellcheck source=lib/tunnel.sh
 . "$SELF_DIR/lib/tunnel.sh"
+# shellcheck source=lib/kernel.sh
+. "$SELF_DIR/lib/kernel.sh"
 
 ARGO_OUT_DATA="{}"
 JSON_MODE=0
@@ -38,6 +40,12 @@ ARGO_DOMAIN_ARG=""
 ARGO_PROTO=""
 ARGO_PROBE_PATH=""
 ARGO_TIMEOUT=""
+ARGO_ORIGIN_PORT=""
+ARGO_ORIGIN_PROTO=""
+ARGO_ORIGIN_HOST=""
+ATTACH_NODE=""
+ATTACH_PROJECT=""
+ATTACH_PORT=""
 JOURNAL_LIMIT=""
 
 usage() {
@@ -49,7 +57,12 @@ kctl.sh —— Argo 隧道机器接口（schema 1）
   kctl.sh status --json
   kctl.sh tunnel start  [--tunnel quick|named] [--token T | --creds PATH]
                         [--domain D] [--port N] [--proto http2|quic]
+                        [--origin-port N] [--origin-proto http|https]
+                        [--origin-host 127.0.0.1]
                         [--probe-path /] [--timeout S] --json
+  kctl.sh tunnel attach --node NODE --project xray|mihomo|sing-box|hysteria2
+                        [--port 443] --json
+        # 让内核自己把节点 server/sni 改到当前 Argo 域名；Argo 不直接改内核配置
   kctl.sh tunnel stop    --json
   kctl.sh tunnel restart --json
   kctl.sh tunnel domain  --json
@@ -114,6 +127,9 @@ parse_start_flags() {
       --creds)  ARGO_CREDS="${2:-}"; shift 2 ;;
       --domain) ARGO_DOMAIN_ARG="${2:-}"; shift 2 ;;
       --proto|--protocol) ARGO_PROTO="${2:-}"; shift 2 ;;
+      --origin-port)  ARGO_ORIGIN_PORT="${2:-}"; shift 2 ;;
+      --origin-proto) ARGO_ORIGIN_PROTO="${2:-}"; shift 2 ;;
+      --origin-host)  ARGO_ORIGIN_HOST="${2:-}"; shift 2 ;;
       --probe-path) ARGO_PROBE_PATH="${2:-}"; shift 2 ;;
       --timeout) ARGO_TIMEOUT="${2:-}"; shift 2 ;;
       --json) JSON_MODE=1; shift ;;
@@ -145,6 +161,7 @@ JSON
 
 cmd_capabilities() {
   local bin sup start_ok named_ok reason domain_sync_ok unit_ok keep cfver
+  local attach_ok=0 attach_reason="" kernel_kctl="" kp k
   bin=$(argo_cf_bin 2>/dev/null || printf '')
   sup=$(argo_supervisor)
   cfver=$(argo_cf_version 2>/dev/null || printf '')
@@ -163,8 +180,18 @@ cmd_capabilities() {
   [ "$start_ok" = "1" ] && named_ok=1 || named_ok=0
   domain_sync_ok=1
 
+  # attach 的真实判据：能找到一个内核 kctl（能力本身在 attach 时再探）
+  for kp in xray mihomo sing-box; do
+    if k=$(kernel_kctl_find "$kp" 2>/dev/null); then
+      attach_ok=1; kernel_kctl="$k"; break
+    fi
+  done
+  if [ "$attach_ok" != "1" ]; then
+    attach_reason="未发现内核 kctl（用 ARGO_KERNEL_KCTL / ARGO_KERNEL_DIR 指定）"
+  fi
+
   ARGO_OUT_DATA=$(cat <<JSON
-{"schema":$ARGO_SCHEMA,"project":"argo","version":$(jstr "$ARGO_VERSION"),"supervisor":$(jstr "$sup"),"cloudflared":{"installed":$(jbool "$( [ -n "$bin" ] && echo 1 || echo 0 )"),"path":$(jstr_or_null "$bin"),"version":$(jstr_or_null "$cfver")},"unit_installed":$(jbool "$unit_ok"),"commands":{"tunnel.start":{"supported":$(jbool "$start_ok"),"since":1,"modes":["quick","named"]$( [ -n "$reason" ] && printf ',"reason":%s' "$(jstr "$reason")" ),"named_ready":$(jbool "$named_ok"),"requires":["cloudflared","supervisor"]},"tunnel.stop":{"supported":$(jbool "$start_ok"),"since":1,"idempotent":true},"tunnel.restart":{"supported":$(jbool "$start_ok"),"since":1},"tunnel.domain":{"supported":$(jbool "$domain_sync_ok"),"since":1,"modes":["quick","named"]},"tunnel.sync":{"supported":$(jbool "$domain_sync_ok"),"since":1,"target":"pcc-subscription","idempotent":true},"tunnel.rollback":{"supported":$(jbool "$domain_sync_ok"),"since":1},"tunnel.journal":{"supported":true,"since":1,"keep":$(jnum "$keep")},"status":{"supported":true,"since":1},"health":{"supported":true,"since":1,"interval_s":60}},"limits":{"quick_domain_changes":true,"probe_timeout_s":$(jnum "${ARGO_PROBE_TIMEOUT:-8}")},"notes":["临时隧道域名每次重建都可能变化，必须靠 sync 回写","命名隧道域名稳定，但需在 Cloudflare 侧配置 ingress"]}
+{"schema":$ARGO_SCHEMA,"project":"argo","version":$(jstr "$ARGO_VERSION"),"supervisor":$(jstr "$sup"),"cloudflared":{"installed":$(jbool "$( [ -n "$bin" ] && echo 1 || echo 0 )"),"path":$(jstr_or_null "$bin"),"version":$(jstr_or_null "$cfver")},"unit_installed":$(jbool "$unit_ok"),"commands":{"tunnel.start":{"supported":$(jbool "$start_ok"),"since":1,"modes":["quick","named"]$( [ -n "$reason" ] && printf ',"reason":%s' "$(jstr "$reason")" ),"named_ready":$(jbool "$named_ok"),"requires":["cloudflared","supervisor"],"origin":{"port":true,"proto":["http","https"],"host":true}},"tunnel.stop":{"supported":$(jbool "$start_ok"),"since":1,"idempotent":true},"tunnel.restart":{"supported":$(jbool "$start_ok"),"since":1},"tunnel.domain":{"supported":$(jbool "$domain_sync_ok"),"since":1,"modes":["quick","named"]},"tunnel.sync":{"supported":$(jbool "$domain_sync_ok"),"since":1,"target":"pcc-subscription","idempotent":true,"chains":["subscription","attachments"]},"tunnel.rollback":{"supported":$(jbool "$domain_sync_ok"),"since":1},"tunnel.journal":{"supported":true,"since":1,"keep":$(jnum "$keep")},"tunnel.origin":{"supported":true,"since":1,"proto":["http","https"],"host_default":"127.0.0.1","modes":["quick","named"]},"tunnel.attach":{"supported":$(jbool "$attach_ok")$( [ -n "$attach_reason" ] && printf ',"reason":%s' "$(jstr "$attach_reason")" ),"since":1,"requires":["kernel:kctl","capability:server.node.set-endpoint"],"projects":["xray","mihomo","sing-box"],"excluded":["hysteria2"],"kernel_kctl":$(jstr_or_null "$kernel_kctl")},"status":{"supported":true,"since":1},"health":{"supported":true,"since":1,"interval_s":60}},"limits":{"quick_domain_changes":true,"probe_timeout_s":$(jnum "${ARGO_PROBE_TIMEOUT:-8}")},"notes":["临时隧道域名每次重建都可能变化，必须靠 sync 回写","命名隧道域名稳定，但需在 Cloudflare 侧配置 ingress","Argo 只承载内核的本地 HTTP/WS 入站；Reality/UDP（hysteria2、tuic）不能走 CDN"]}
 JSON
 )
   respond "OK" "argo capabilities"
@@ -197,6 +224,29 @@ cmd_tunnel() {
     start)
       parse_start_flags "$@" || return 2
       [ -n "$ARGO_MODE" ] || ARGO_MODE="quick"
+      # --origin-port 与 --port 是同一个"内核本地入站端口"；冲突就直接拒绝
+      if [ -n "$ARGO_ORIGIN_PORT" ]; then
+        argo_valid_port "$ARGO_ORIGIN_PORT" || \
+          die_arg "--origin-port 必须是 1-65535 的整数" "$(printf '{"value":%s}' "$(jstr "$ARGO_ORIGIN_PORT")")"
+        if [ -n "$ARGO_PORT" ] && [ "$ARGO_PORT" != "$ARGO_ORIGIN_PORT" ]; then
+          die_arg "--port 与 --origin-port 冲突（同一个入口端口，只给一个）" \
+            "$(printf '{"port":%s,"origin_port":%s}' "$(jstr "$ARGO_PORT")" "$(jstr "$ARGO_ORIGIN_PORT")")"
+        fi
+        ARGO_PORT="$ARGO_ORIGIN_PORT"
+      fi
+      if [ -n "$ARGO_ORIGIN_PROTO" ]; then
+        case "$ARGO_ORIGIN_PROTO" in
+          http|https) ;;
+          *) die_arg "--origin-proto 只支持 http|https" \
+               "$(printf '{"value":%s,"allowed":["http","https"]}' "$(jstr "$ARGO_ORIGIN_PROTO")")" ;;
+        esac
+      fi
+      if [ -n "$ARGO_ORIGIN_HOST" ]; then
+        case "$ARGO_ORIGIN_HOST" in
+          *[[:space:]]*) die_arg "--origin-host 不能含空白" \
+            "$(printf '{"value":%s}' "$(jstr "$ARGO_ORIGIN_HOST")")" ;;
+        esac
+      fi
       [ -n "$ARGO_PORT" ] || ARGO_PORT="$ARGO_DEF_PORT"
       [ -n "$ARGO_TIMEOUT" ] || ARGO_TIMEOUT="${ARGO_START_TIMEOUT:-45}"
       argo_is_uint "$ARGO_TIMEOUT" || die_arg "--timeout 必须是正整数" "{\"value\":$(jstr "$ARGO_TIMEOUT")}"
@@ -259,6 +309,44 @@ cmd_tunnel() {
       tunnel_rollback; local rc=$?
       argo_unlock
       if [ "$rc" = "0" ]; then respond "OK" "rolled back" 0; else respond "NO_SNAPSHOT" "没有可回滚的快照" 1; fi
+      ;;
+    attach)
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --node)    ATTACH_NODE="${2:-}"; shift 2 ;;
+          --project) ATTACH_PROJECT="${2:-}"; shift 2 ;;
+          --port)    ATTACH_PORT="${2:-}"; shift 2 ;;
+          *) die_arg "未知参数: $1" "$(printf '{"arg":%s}' "$(jstr "$1")")" ;;
+        esac
+      done
+      [ -n "$ATTACH_NODE" ] || die_arg "tunnel attach 需要 --node <node_key>" '{"field":"node"}'
+      [ -n "$ATTACH_PROJECT" ] || die_arg "tunnel attach 需要 --project <kernel>" '{"field":"project"}'
+      kernel_project_normalize "$ATTACH_PROJECT" >/dev/null 2>&1 || \
+        die_arg "未知内核：${ATTACH_PROJECT}（xray|mihomo|sing-box|hysteria2）" \
+          "$(printf '{"project":%s}' "$(jstr "$ATTACH_PROJECT")")"
+      kernel_node_valid "$ATTACH_NODE" || \
+        die_arg "节点名不合法（只允许字母数字._:@+- ，不含空白）" \
+          "$(printf '{"node":%s}' "$(jstr "$ATTACH_NODE")")"
+      [ -n "$ATTACH_PORT" ] || ATTACH_PORT="$ARGO_DEF_ATTACH_PORT"
+      argo_valid_port "$ATTACH_PORT" || \
+        die_arg "--port 必须是 1-65535 的整数" "$(printf '{"value":%s}' "$(jstr "$ATTACH_PORT")")"
+      local attach_proj
+      attach_proj=$(kernel_project_normalize "$ATTACH_PROJECT")
+      if ! kernel_project_supports_cdn "$attach_proj"; then
+        die_unsup "${attach_proj} 是 UDP/QUIC 协议，Cloudflare CDN 不转发 UDP，不能挂到 Argo" \
+          "$(printf '{"project":%s,"supported":false,"hint":"hysteria2/tuic 只能直连服务器 IP:端口"}' "$(jstr "$attach_proj")")"
+      fi
+      argo_dirs || die_unsup "无法创建状态目录（权限不足）" "$(printf '{"state":%s}' "$(jstr "$ARGO_STATE")")"
+      argo_lock 20 || die_unsup "另一个操作正在进行（锁占用）" '{"lock":true}'
+      tunnel_attach; local arc=$?
+      argo_unlock
+      case "$arc" in
+        0) respond "OK" "node attached" 0 ;;
+        2) respond "INVALID_ARGUMENT" "参数错误" 2 ;;
+        3) respond "UNSUPPORTED" "内核不支持 server node set-endpoint（未做任何改动）" 3 ;;
+        6) respond "KERNEL_TIMEOUT" "内核 set-endpoint 超时" 6 ;;
+        *) respond "ATTACH_FAILED" "内核回写失败（未假装改动）" 1 ;;
+      esac
       ;;
     ""|-h|--help|help) usage; return 0 ;;
     *) die_arg "未知 tunnel 子命令: $sub" "{\"subcommand\":$(jstr "$sub")}" ;;

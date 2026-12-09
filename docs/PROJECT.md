@@ -2,6 +2,9 @@
 
 > 一句话：**把 cloudflared 隧道做成"机器上的一个事实"**——有守护、有状态、有 journal、
 > 域名变了会自己回写订阅；终端里用菜单、PCC 里用面板，走的是**同一份 `kctl.sh`**。
+>
+> 产品定位：**Argo 是四内核（xray / mihomo / sing-box / hysteria2）的"入口层"，不是独立代理。**
+> 它自己不产生任何节点协议，只把内核的**本地 HTTP/WS 入站**挂到 Cloudflare 域名上。
 
 - 仓库：`https://github.com/mi1314cat/argo`（新项目，第六个）
 - 接口规范：`handoff/design-2026-12-09/ARGO-NEW-PROJECT-CONTRACT.md`
@@ -30,6 +33,38 @@
 这条边界是 PCC `ARCHITECTURE.md` 铁律 1/2 的直接推论：**节点与订阅的真源只有一个**，
 argo 只贡献"域名"这一个字段，绝不自己造第二份节点配置。
 
+## 1.5 和四内核怎么配合：入口层，不是代理
+
+```
+客户端 ──TLS──► Cloudflare 边缘 ──隧道──► cloudflared ──HTTP──► 127.0.0.1:<内核入站端口>
+                 (Argo 域名)              (RN 上的 tunnel)       (xray / mihomo / sing-box 的 ws 入站)
+```
+
+**两条物理约束（不是实现选择）：**
+
+1. **只有 HTTP 系传输能挂 Argo**：HTTP / HTTPS / WS / gRPC / XHTTP（xhttp 属 HTTP 语义，需实测）；
+   **Reality**（裸 TCP + 伪装 TLS）、**Hysteria2 / TUIC**（UDP/QUIC）、**裸 TCP** 都过不了 CDN；
+2. **节点配置的权威在内核**：Argo 不读、不写内核配置文件，只在域名变化时调用契约命令
+   `kctl server node set-endpoint --name <node> --server <域名> --sni <域名> --port 443 --json`；
+   内核没实现 → `UNSUPPORTED(3)` + reason，**绝不假装改过**。
+
+**配合矩阵：**
+
+| 内核 | 可挂 Argo 的节点形态 | 关键参数 | 备注 |
+|---|---|---|---|
+| **xray** | `vless-ws`、`vmess-ws`、`trojan-ws`、`vless-xhttp` | `server=Argo域名`、`sni=Argo域名`、`port=443`、`path` | 最成熟；Reality 档**不能**走 Argo |
+| **mihomo** | `vless-ws`、`trojan-ws`、CDN 档（`cdn-v-ws`/`cdn-t-ws`） | `FRONT_DOMAIN=Argo域名`、host/path | 它的 CDN 档本来就是为这个场景设计的 |
+| **sing-box** | `vless` + `SB_ARG_TRANSPORT=ws` | `transport=ws`、`tr_path`、`server_name=Argo域名` | 已支持 ws 参数 |
+| **hysteria2** | ❌ **不能** | — | UDP/QUIC，CDN 不转发；只能直连服务器 IP |
+
+**正确使用顺序：**
+
+1. 内核建一个 ws/http 类入站，只监听 `127.0.0.1:<port>`（公网侧用防火墙挡住直连）；
+2. Argo：`kctl.sh tunnel start --origin-port <内核入站端口>`（quick / named 都支持）；
+3. Argo：`kctl.sh tunnel attach --node <node_key> --project <kernel>`；
+4. 域名变化（quick 隧道重建 / named 换域名）→ `tunnel sync` 会**依次**回写所有已 attach 节点；
+   任一失败 → 保留上一份域名 + `sync_failed` + `status.stale=true`。
+
 ## 2. 两种入口，一份逻辑
 
 | 入口 | 文件 | 谁用 | 实现方式 |
@@ -56,15 +91,16 @@ argo 只贡献"域名"这一个字段，绝不自己造第二份节点配置。
 ```
 /opt/argo/                     ← 代码（install.sh 铺）
 ├── kctl.sh                    ← 唯一机器接口
-├── lib/{common,json,state,domain,tunnel,supervise,run}.sh
+├── lib/{common,json,state,domain,tunnel,kernel,supervise,run}.sh
 ├── bin/{cloudflared,argo-run} ← argo-run 是**唯一**构造 cloudflared 命令行的位置
 └── panel/menu.sh
 /etc/argo/argo.conf            ← 模式/端口/域名/同步钩子（0640）
 /etc/argo/token.env            ← TUNNEL_TOKEN（0600；从不进 argv、不进 unit 文件）
 /var/lib/argo/
 ├── state.env                  ← running/域名/uptime/重连次数…（status 的事实来源）
-├── journal.jsonl              ← 事件流（默认留 200 条）
+├── journal.jsonl              ← 事件流（默认留 200 条；含 node_attach / sync_failed）
 ├── cloudflared.log            ← 进程输出（5MB 轮转）
+├── attachments.list           ← 已挂到本隧道的节点（node/project/server/sni/port/synced_domain）
 ├── subscription/argo-domain.json(+.prev/时间戳备份)
 └── backoff.env                ← 指数退避游标
 /etc/systemd/system/argo-tunnel.service     ← Restart=always, RestartSec=5
@@ -99,8 +135,11 @@ argo 只贡献"域名"这一个字段，绝不自己造第二份节点配置。
 ```
 kctl.sh version --json
 kctl.sh capabilities --json
-kctl.sh status --json
-kctl.sh tunnel start [--tunnel quick|named] [--token T|--creds P] [--domain D] [--port N] [--timeout S] --json
+kctl.sh status --json                        # 含 origin{port,proto,host,url} / stale / sync.failed
+kctl.sh tunnel start [--tunnel quick|named] [--token T|--creds P] [--domain D] [--port N]
+                     [--origin-port N] [--origin-proto http|https] [--origin-host 127.0.0.1]
+                     [--timeout S] --json
+kctl.sh tunnel attach --node NODE --project xray|mihomo|sing-box|hysteria2 [--port 443] --json
 kctl.sh tunnel stop|restart|domain|sync|rollback --json
 kctl.sh journal [--limit N] --json
 kctl.sh health --json          # 供 argo-health.timer 调用
@@ -111,6 +150,7 @@ kctl.sh health --json          # 供 argo-health.timer 调用
 ## 7. 非目标（明确不做）
 
 - 不做第二个节点配置真源：不生成 `xr.json`/`sb.json`/订阅正文；
+- **不直接改内核配置**：只调用内核契约命令（`server node set-endpoint`），不落内核文件；
 - 不接管协议探测与优选 IP（那是内核与 `xcf` 类工具的事）；
 - 不在 PCC 内起 cloudflared（PCC 重启不能连带隧道一起死）；
 - 不用 cron 保活（历史证明 `@reboot` + 重跑脚本会漏掉"域名变了但订阅没刷新"这一段）。

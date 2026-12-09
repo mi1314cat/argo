@@ -132,6 +132,8 @@ sup_restart() { sup_stop; sleep 1; sup_start; }
 tunnel_start() {
   local mode="${ARGO_MODE:-}" port="${ARGO_PORT:-$ARGO_DEF_PORT}" timeout="${ARGO_TIMEOUT:-45}"
   local bin sup domain="" changed=0 rc=0 started_utc
+  local oport="${ARGO_ORIGIN_PORT:-}" oproto="${ARGO_ORIGIN_PROTO:-}" ohost="${ARGO_ORIGIN_HOST:-}"
+  local origin_port="" origin_proto="" origin_host="" origin_url="" sync_ok=0
 
   bin=$(argo_cf_bin) || {
     last_error_set "UNSUPPORTED" "cloudflared not installed"
@@ -153,6 +155,49 @@ tunnel_start() {
       fi
       ;;
     *) ARGO_OUT_DATA="{\"field\":\"tunnel\",\"value\":$(jstr "$mode"),\"allowed\":[\"quick\",\"named\"]}"; return 2 ;;
+  esac
+
+  # ---- 入口（origin）：内核的本地 HTTP/WS 入站 ----
+  # --origin-port 与 --port 是同义词（都是"被穿透的本地端口"）；
+  # 冲突时在 kctl 参数层就拒绝，不把歧义带到这里。
+  if [ -n "$oport$oproto$ohost" ]; then
+    argo_valid_port "${oport:-$port}" || {
+      ARGO_OUT_DATA=$(printf '{"field":"origin_port","value":%s}' "$(jstr "${oport:-}")")
+      return 2
+    }
+    case "${oproto:-$ARGO_DEF_ORIGIN_PROTO}" in
+      http|https) ;;
+      *)
+        ARGO_OUT_DATA=$(printf '{"field":"origin_proto","value":%s,"allowed":["http","https"]}' \
+          "$(jstr "${oproto:-}")")
+        return 2
+        ;;
+    esac
+    case "${ohost:-$ARGO_DEF_ORIGIN_HOST}" in
+      *[[:space:]]*)
+        ARGO_OUT_DATA=$(printf '{"field":"origin_host","value":%s}' "$(jstr "${ohost:-}")")
+        return 2
+        ;;
+    esac
+    conf_set ORIGIN_PORT "${oport:-$port}"
+    conf_set ORIGIN_PROTO "${oproto:-$ARGO_DEF_ORIGIN_PROTO}"
+    conf_set ORIGIN_HOST "${ohost:-$ARGO_DEF_ORIGIN_HOST}"
+    conf_set ORIGIN_EXPLICIT 1
+  else
+    # 没显式给 origin：保持已存值；首次启动补默认（= 旧行为 http://127.0.0.1:<port>）
+    [ -n "$(conf_get ORIGIN_PORT "")" ] || conf_set ORIGIN_PORT "$port"
+    [ -n "$(conf_get ORIGIN_PROTO "")" ] || conf_set ORIGIN_PROTO "$ARGO_DEF_ORIGIN_PROTO"
+    [ -n "$(conf_get ORIGIN_HOST "")" ] || conf_set ORIGIN_HOST "$ARGO_DEF_ORIGIN_HOST"
+    [ -n "$(conf_get ORIGIN_EXPLICIT "")" ] || conf_set ORIGIN_EXPLICIT 0
+    # --port 就是内核入站端口：origin 端口永远跟随它（避免 PORT 与 ORIGIN_PORT 漂移）
+    conf_set ORIGIN_PORT "$port"
+  fi
+  origin_port=$(conf_get ORIGIN_PORT "$port")
+  origin_proto=$(conf_get ORIGIN_PROTO "$ARGO_DEF_ORIGIN_PROTO")
+  origin_host=$(conf_get ORIGIN_HOST "$ARGO_DEF_ORIGIN_HOST")
+  case "$origin_host" in
+    *:*) origin_url="${origin_proto}://[${origin_host}]:${origin_port}" ;;
+    *)   origin_url="${origin_proto}://${origin_host}:${origin_port}" ;;
   esac
 
   sup=$(argo_supervisor)
@@ -208,17 +253,22 @@ tunnel_start() {
       domain_record "$domain" "quick" || changed=1
       state_set DOMAIN_AT "$(argo_utc)"
       journal_add "domain_obtained" "OK" "quick tunnel ready" "" "$domain"
-      # 首次拿到或变更 → 立刻回写一次订阅（契约 §4.2）
-      ARGO_SYNC_QUIET=1 tunnel_sync >/dev/null 2>&1 || true
+      # 首次拿到或变更 → 立刻回写一次订阅 + 已挂载节点（契约 §4.2）
+      ARGO_SYNC_QUIET=1 tunnel_sync >/dev/null 2>&1 && sync_ok=1
       if ! domain_probe "$domain" "$(conf_get PROBE_PATH "$ARGO_DEF_PROBE_PATH")"; then
         journal_add "domain_probe" "PROBE_FAILED" "probe http=${ARGO_PROBE_CODE:-000}" "" "$domain"
       fi
-      ARGO_OUT_DATA="{\"mode\":\"quick\",\"running\":true,\"supervisor\":$(jstr "$sup"),\"domain\":$(jstr "$domain"),\"port\":$port,\"domain_changed\":$(jbool "$changed"),\"synced\":true}"
+      ARGO_OUT_DATA=$(printf '{"mode":"quick","running":true,"supervisor":%s,"domain":%s,"port":%s,"origin":{"port":%s,"proto":%s,"host":%s,"url":%s},"domain_changed":%s,"synced":%s}' \
+        "$(jstr "$sup")" "$(jstr "$domain")" "$(jnum "$port")" \
+        "$(jnum "$origin_port")" "$(jstr "$origin_proto")" "$(jstr "$origin_host")" "$(jstr "$origin_url")" \
+        "$(jbool "$changed")" "$(jbool "$sync_ok")")
       return 0
     fi
     journal_add "start_failed" "DOMAIN_TIMEOUT" "quick tunnel gave no domain in ${timeout}s"
     last_error_set "DOMAIN_TIMEOUT" "quick tunnel gave no domain in ${timeout}s"
-    ARGO_OUT_DATA="{\"mode\":\"quick\",\"running\":true,\"supervisor\":$(jstr "$sup"),\"domain\":\"\",\"port\":$port,\"hint\":\"守护在跑，域名未出；health 定时器会继续重试\"}"
+    ARGO_OUT_DATA=$(printf '{"mode":"quick","running":true,"supervisor":%s,"domain":"","port":%s,"origin":{"port":%s,"proto":%s,"host":%s,"url":%s},"hint":"守护在跑，域名未出；health 定时器会继续重试"}' \
+      "$(jstr "$sup")" "$(jnum "$port")" \
+      "$(jnum "$origin_port")" "$(jstr "$origin_proto")" "$(jstr "$origin_host")" "$(jstr "$origin_url")")
     return 6
   fi
 
@@ -227,11 +277,14 @@ tunnel_start() {
   if domain_valid "$domain"; then
     domain_record "$domain" "named" || changed=1
     journal_add "domain_obtained" "OK" "named tunnel domain from config" "" "$domain"
-    ARGO_SYNC_QUIET=1 tunnel_sync >/dev/null 2>&1 || true
+    ARGO_SYNC_QUIET=1 tunnel_sync >/dev/null 2>&1 && sync_ok=1
   else
     journal_add "domain_missing" "OK" "named tunnel 域名未配置（argo.conf DOMAIN 或 --domain）"
   fi
-  ARGO_OUT_DATA="{\"mode\":\"named\",\"running\":true,\"supervisor\":$(jstr "$sup"),\"domain\":$(jstr "$domain"),\"port\":$port,\"domain_changed\":$(jbool "$changed"),\"synced\":true}"
+  ARGO_OUT_DATA=$(printf '{"mode":"named","running":true,"supervisor":%s,"domain":%s,"port":%s,"origin":{"port":%s,"proto":%s,"host":%s,"url":%s},"domain_changed":%s,"synced":%s}' \
+    "$(jstr "$sup")" "$(jstr "$domain")" "$(jnum "$port")" \
+    "$(jnum "$origin_port")" "$(jstr "$origin_proto")" "$(jstr "$origin_host")" "$(jstr "$origin_url")" \
+    "$(jbool "$changed")" "$(jbool "$sync_ok")")
   return 0
 }
 
@@ -275,6 +328,8 @@ tunnel_restart() {
 tunnel_status() {
   local running unit_state mode domain age stale uptime started_at reconnects
   local ec em et sup bin port sync_at journal_n next_retry now gen
+  local origin_port origin_proto origin_host origin_url
+  local attach_n sync_failed sync_error
 
   running=$(tunnel_running)
   unit_state=$(tunnel_unit_state)
@@ -296,10 +351,32 @@ tunnel_status() {
   next_retry=$(backoff_remaining)
   gen=$(state_get DOMAIN_GENERATION "0"); argo_is_uint "$gen" || gen=0
 
-  ARGO_OUT_DATA=$(cat <<JSON
-{"running":$(jbool "$running"),"unit_state":$(jstr "$unit_state"),"mode":$(jstr "$mode"),"supervisor":$(jstr "$sup"),"port":$(jnum "$port"),"pid":$(jnum "$(tunnel_pid)"),"domain":$(jstr_or_null "$domain"),"domain_age_s":$(jnum "$age"),"domain_generation":$(jnum "$gen"),"stale":$(jbool "$stale"),"uptime_s":$(jnum "$uptime"),"started_at":$(jstr_or_null "$(state_get STARTED_AT_UTC "")"),"reconnects":$(jnum "$reconnects"),"next_retry_in":$(jnum "$next_retry"),"last_error":{"code":$(jstr "$ec"),"message":$(jstr "$em"),"ts":$(jstr "$et")},"last_error_message":$(jstr "$em"),"sync":{"target":$(jstr "$(conf_get SYNC_TARGET "$ARGO_DEF_SYNC_TARGET")"),"updated_at":$(jstr "$sync_at"),"domain":$(jstr_or_null "$(state_get SYNC_DOMAIN "")")},"journal_count":$(jnum "$journal_n"),"cloudflared":$(jstr_or_null "$bin"),"unit":$(jstr "$ARGO_UNIT")}
-JSON
-)
+  # 入口（origin）：内核本地入站的端口/协议/host
+  origin_port=$(conf_get ORIGIN_PORT "$port")
+  origin_proto=$(conf_get ORIGIN_PROTO "$ARGO_DEF_ORIGIN_PROTO")
+  origin_host=$(conf_get ORIGIN_HOST "$ARGO_DEF_ORIGIN_HOST")
+  case "$origin_host" in
+    *:*) origin_url="${origin_proto}://[${origin_host}]:${origin_port}" ;;
+    *)   origin_url="${origin_proto}://${origin_host}:${origin_port}" ;;
+  esac
+
+  # 同步失败（含节点回写失败）也算 stale：域名/节点已经不同步了
+  attach_n=$(attach_count)
+  sync_failed=$(state_get SYNC_FAILED "0")
+  sync_error=$(state_get SYNC_ERROR "")
+  [ "$sync_failed" = "1" ] && stale=1
+
+  ARGO_OUT_DATA=$(printf '{"running":%s,"unit_state":%s,"mode":%s,"supervisor":%s,"port":%s,"pid":%s,"domain":%s,"domain_age_s":%s,"domain_generation":%s,"stale":%s,"uptime_s":%s,"started_at":%s,"reconnects":%s,"next_retry_in":%s,"last_error":{"code":%s,"message":%s,"ts":%s},"last_error_message":%s,"origin":{"port":%s,"proto":%s,"host":%s,"url":%s},"sync":{"target":%s,"updated_at":%s,"domain":%s,"failed":%s,"error":%s,"attachments":%s},"attachments":%s,"attachments_count":%s,"journal_count":%s,"cloudflared":%s,"unit":%s}' \
+    "$(jbool "$running")" "$(jstr "$unit_state")" "$(jstr "$mode")" "$(jstr "$sup")" \
+    "$(jnum "$port")" "$(jnum "$(tunnel_pid)")" "$(jstr_or_null "$domain")" \
+    "$(jnum "$age")" "$(jnum "$gen")" "$(jbool "$stale")" "$(jnum "$uptime")" \
+    "$(jstr_or_null "$(state_get STARTED_AT_UTC "")")" "$(jnum "$reconnects")" "$(jnum "$next_retry")" \
+    "$(jstr "$ec")" "$(jstr "$em")" "$(jstr "$et")" "$(jstr "$em")" \
+    "$(jnum "$origin_port")" "$(jstr "$origin_proto")" "$(jstr "$origin_host")" "$(jstr "$origin_url")" \
+    "$(jstr "$(conf_get SYNC_TARGET "$ARGO_DEF_SYNC_TARGET")")" "$(jstr "$sync_at")" \
+    "$(jstr_or_null "$(state_get SYNC_DOMAIN "")")" "$(jbool "$sync_failed")" "$(jstr "$sync_error")" \
+    "$(jnum "$attach_n")" "$(attach_json_array)" "$(jnum "$attach_n")" "$(jnum "$journal_n")" \
+    "$(jstr_or_null "$bin")" "$(jstr "$ARGO_UNIT")")
   return 0
 }
 
@@ -343,6 +420,7 @@ tunnel_domain() {
 # ------------------------------------------------------------
 tunnel_sync() {
   local domain mode changed=0 gen tmp hook target snap_core old_domain
+  local attach_n=0 attach_attempted=0 attach_rc=0 kept_snap=""
   domain=$(domain_current_get)
   mode=$(state_get MODE "$(conf_get MODE "")")
   target=$(conf_get SYNC_TARGET "$ARGO_DEF_SYNC_TARGET")
@@ -356,6 +434,42 @@ tunnel_sync() {
 
   mkdir -p "$ARGO_SUB_DIR" || { ARGO_OUT_DATA='{"synced":false,"reason":"STATE_DIR_UNAVAILABLE"}'; return 1; }
 
+  # ---- 0) 已 attach 的节点：先把域名回写内核（内核是权威；失败绝不推进快照）----
+  # 顺序：节点 → 快照 → hook。任一节点失败 → 当前快照保持上一份（.prev 不动），
+  # 并尽力把已经改成新域名的节点退回上一个域名，避免"一半新域名、一半旧域名"。
+  attach_n=$(attach_count)
+  if [ "$attach_n" -gt 0 ]; then
+    attach_sync_pending "$domain"
+    attach_rc=$?
+    attach_attempted="$SYNC_ATTACH_ATTEMPTED"
+    if [ "$attach_rc" != "0" ]; then
+      # 快照没有推进：报告"当前保留的是哪个域名"，而不是刚拿到的那个
+      if [ -f "$ARGO_SUB_FILE" ]; then
+        kept_snap=$(jget "$(cat "$ARGO_SUB_FILE" 2>/dev/null)" domain)
+      fi
+      [ -n "$kept_snap" ] || kept_snap=$(domain_prev_get "")
+      state_set SYNC_FAILED "1"
+      state_set SYNC_ERROR "${SYNC_ATTACH_CODE:-ATTACH_FAILED}: ${SYNC_ATTACH_REASON:-node attach failed}"
+      last_error_set "${SYNC_ATTACH_CODE:-ATTACH_FAILED}" "${SYNC_ATTACH_REASON:-node attach failed}"
+      journal_add "sync_failed" "${SYNC_ATTACH_CODE:-ATTACH_FAILED}" \
+        "node attach failed; kept previous domain" "" "$domain" \
+        "\"node\":$(jstr "$SYNC_ATTACH_FAILED_NODE"),\"project\":$(jstr "$SYNC_ATTACH_FAILED_PROJECT"),\"server\":$(jstr "$domain"),\"kept_domain\":$(jstr_or_null "$kept_snap"),\"reason\":$(jstr "${SYNC_ATTACH_REASON:-unknown}"),\"reverted\":$(jbool "$SYNC_ATTACH_REVERTED")"
+      ARGO_OUT_DATA=$(printf '{"synced":false,"changed":false,"reason":%s,"node":%s,"project":%s,"domain":%s,"kept_domain":%s,"target":%s,"reverted":%s,"attachments":{"total":%s,"attempted":%s,"applied":%s}}' \
+        "$(jstr "${SYNC_ATTACH_CODE:-ATTACH_FAILED}")" "$(jstr "$SYNC_ATTACH_FAILED_NODE")" \
+        "$(jstr "$SYNC_ATTACH_FAILED_PROJECT")" "$(jstr "$domain")" \
+        "$(jstr_or_null "$kept_snap")" "$(jstr "$target")" \
+        "$(jbool "$SYNC_ATTACH_REVERTED")" "$(jnum "$attach_n")" \
+        "$(jnum "$attach_attempted")" "$(jnum "$SYNC_ATTACH_APPLIED_COUNT")")
+      return 1
+    fi
+    state_set SYNC_FAILED "0"
+    state_set SYNC_ERROR ""
+    if [ "$attach_attempted" -gt 0 ]; then
+      journal_add "node_sync" "OK" "node endpoints synced to current domain" "" "$domain" \
+        "\"applied\":$(jnum "$attach_attempted"),\"nodes\":$(jstr "$SYNC_ATTACH_APPLIED")"
+    fi
+  fi
+
   # 幂等判据：语义字段一致就算没变（不看时间戳，避免"永远 changed"）
   old_domain=""
   if [ -f "$ARGO_SUB_FILE" ]; then
@@ -365,7 +479,9 @@ tunnel_sync() {
     # 事务补写：如果上次 sync 成功但 state 没落（崩溃恢复），这里对齐
     state_set SYNC_DOMAIN "$domain"
     state_set SYNC_AT "$(state_get SYNC_AT "$(argo_utc)")"
-    ARGO_OUT_DATA="{\"synced\":true,\"changed\":false,\"domain\":$(jstr "$domain"),\"mode\":$(jstr "$mode"),\"target\":$(jstr "$target"),\"path\":$(jstr "$ARGO_SUB_FILE"),\"updated_at\":$(jstr_or_null "$(state_get SYNC_AT "")")}"
+    ARGO_OUT_DATA=$(printf '{"synced":true,"changed":false,"domain":%s,"mode":%s,"target":%s,"path":%s,"attachments_applied":%s,"updated_at":%s}' \
+      "$(jstr "$domain")" "$(jstr "$mode")" "$(jstr "$target")" "$(jstr "$ARGO_SUB_FILE")" \
+      "$(jnum "$attach_attempted")" "$(jstr_or_null "$(state_get SYNC_AT "")")")
     return 0
   fi
 
@@ -386,12 +502,14 @@ JSON
   tmp="$ARGO_SUB_FILE.tmp.$$"
   if ! printf '%s\n' "$snap_core" >"$tmp" 2>/dev/null; then
     rm -f "$tmp" 2>/dev/null || true
+    state_set SYNC_FAILED "1"; state_set SYNC_ERROR "WRITE_FAILED"
     ARGO_OUT_DATA="{\"synced\":false,\"reason\":\"WRITE_FAILED\"}"
     return 1
   fi
   chmod 0640 "$tmp" 2>/dev/null || true
   if ! mv -f "$tmp" "$ARGO_SUB_FILE"; then
     rm -f "$tmp" 2>/dev/null || true
+    state_set SYNC_FAILED "1"; state_set SYNC_ERROR "WRITE_FAILED"
     ARGO_OUT_DATA="{\"synced\":false,\"reason\":\"WRITE_FAILED\"}"
     return 1
   fi
@@ -408,6 +526,8 @@ JSON
         rm -f "$ARGO_SUB_FILE" 2>/dev/null || true
       fi
       last_error_set "SYNC_HOOK_FAILED" "sync hook failed; rolled back to previous snapshot"
+      state_set SYNC_FAILED "1"
+      state_set SYNC_ERROR "SYNC_HOOK_FAILED: hook failed"
       journal_add "sync_failed" "SYNC_HOOK_FAILED" "hook failed, rolled back" "" "$domain"
       ARGO_OUT_DATA="{\"synced\":false,\"changed\":false,\"reason\":\"SYNC_HOOK_FAILED\",\"rolled_back\":true,\"domain\":$(jstr "$domain"),\"target\":$(jstr "$target")}"
       return 1
@@ -416,11 +536,15 @@ JSON
 
   state_set SYNC_DOMAIN "$domain"
   state_set SYNC_AT "$(argo_utc)"
+  state_set SYNC_FAILED "0"
+  state_set SYNC_ERROR ""
   journal_add "sync" "OK" "subscription snapshot updated" "$old_domain" "$domain" \
     "\"target\":$(jstr "$target"),\"changed\":true"
   last_error_clear
 
-  ARGO_OUT_DATA="{\"synced\":true,\"changed\":true,\"domain\":$(jstr "$domain"),\"mode\":$(jstr "$mode"),\"target\":$(jstr "$target"),\"path\":$(jstr "$ARGO_SUB_FILE"),\"previous_domain\":$(jstr_or_null "$old_domain"),\"updated_at\":$(jstr "$(state_get SYNC_AT "")")}"
+  ARGO_OUT_DATA=$(printf '{"synced":true,"changed":true,"domain":%s,"mode":%s,"target":%s,"path":%s,"previous_domain":%s,"attachments_applied":%s,"updated_at":%s}' \
+    "$(jstr "$domain")" "$(jstr "$mode")" "$(jstr "$target")" "$(jstr "$ARGO_SUB_FILE")" \
+    "$(jstr_or_null "$old_domain")" "$(jnum "$attach_attempted")" "$(jstr "$(state_get SYNC_AT "")")")
   return 0
 }
 

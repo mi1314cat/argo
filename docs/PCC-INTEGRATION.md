@@ -10,15 +10,18 @@
 2. `capabilities` 的 `supported` 必须是真实判据（没装 cloudflared 就是 `false` + `reason`）。
 3. 域名只有一处真源：`argo`。PCC 展示它、把它同步进订阅链路，但**不自己存一份**。
 4. 一次调用只读一行 JSON（`--json` 模式下 stdout 只有一行；诊断全部在 stderr）。
+5. **Argo 是内核的入口层**：PCC 展示"节点 → Argo 入口"的挂载关系，但节点地址的权威在内核；
+   Argo 只通过 `kctl.sh tunnel attach` 请内核改，PCC **不要**替 Argo 改内核配置，也不要存第二份。
 
 ## 2. 命令面 ↔ 契约逐条对应
 
 | 契约要求（§2） | 本仓库实现 | 关键 data 字段 | 幂等 |
 |---|---|---|---|
 | `kctl.sh version --json` | `cmd_version` | `name/version/schema/supervisor/cloudflared{installed,path,version}` | 是 |
-| `kctl.sh capabilities --json` | `cmd_capabilities` | `commands.{tunnel.start,tunnel.stop,tunnel.restart,tunnel.domain,tunnel.sync,tunnel.rollback,tunnel.journal,status,health}` | 是 |
+| `kctl.sh capabilities --json` | `cmd_capabilities` | `commands.{tunnel.start,tunnel.stop,tunnel.restart,tunnel.domain,tunnel.sync,tunnel.origin,tunnel.attach,tunnel.rollback,tunnel.journal,status,health}` | 是 |
 | `kctl.sh status --json` | `cmd_status` | `running/unit_state/mode/domain/domain_age_s/stale/uptime_s/reconnects/last_error{code,message,ts}/next_retry_in/port/pid/sync{...}` | 是 |
-| `kctl.sh tunnel start [--tunnel quick|named] [--token T\|--creds P] --json` | `cmd_tunnel start` | `mode/running/supervisor/domain/port/domain_changed/synced` | 否（会重启隧道） |
+| `kctl.sh tunnel start [--tunnel quick\|named] [--token T\|--creds P] [--origin-port N] [--origin-proto http\|https] [--origin-host H] --json` | `cmd_tunnel start` | `mode/running/supervisor/domain/port/origin{port,proto,host,url}/domain_changed/synced` | 否（会重启隧道） |
+| （扩展）`kctl.sh tunnel attach --node N --project K [--port 443] --json` | `cmd_tunnel attach` → `tunnel_attach` | `attached/node/project/server/sni/port/reason/message/unsupported` | 是（重复 attach 覆盖登记） |
 | `kctl.sh tunnel stop --json` | `cmd_tunnel stop` | `running/unit_state/previous_pid` | **是** |
 | `kctl.sh tunnel restart --json` | `cmd_tunnel restart` | 同 start + `restarted:true` | 否 |
 | `kctl.sh tunnel domain --json` | `cmd_tunnel domain` | `available/domain/url/mode/running/domain_age_s/stale/obtained_at` | 是（只读，会顺带从日志补抓） |
@@ -51,7 +54,13 @@
     "tunnel.start":  {"supported": true, "since": 1, "modes": ["quick","named"],
                       "named_ready": true, "requires": ["cloudflared","supervisor"]},
     "tunnel.domain": {"supported": true, "since": 1},
-    "tunnel.sync":   {"supported": true, "since": 1, "target": "pcc-subscription", "idempotent": true},
+    "tunnel.sync":   {"supported": true, "since": 1, "target": "pcc-subscription", "idempotent": true,
+                      "chains": ["subscription","attachments"]},
+    "tunnel.origin": {"supported": true, "since": 1, "proto": ["http","https"], "host_default": "127.0.0.1"},
+    "tunnel.attach": {"supported": true, "since": 1,
+                      "requires": ["kernel:kctl","capability:server.node.set-endpoint"],
+                      "projects": ["xray","mihomo","sing-box"], "excluded": ["hysteria2"],
+                      "kernel_kctl": "/opt/xray/kctl.sh"},
     "tunnel.journal":{"supported": true, "since": 1, "keep": 200},
     "status":        {"supported": true, "since": 1}
   },
@@ -63,7 +72,10 @@
 规则：
 - `tunnel.start.supported = cloudflared 可执行 && (systemd 可用则 unit 必须已落，否则 nohup 守护可用)`；
 - 不满足时**必须**带 `reason`（例如 `"cloudflared 未安装（跑 install.sh）"`），PCC 原样展示；
-- `tunnel.sync` / `tunnel.domain` / `status` / `journal` 不依赖 cloudflared，恒为 `true`。
+- `tunnel.sync` / `tunnel.domain` / `status` / `journal` 不依赖 cloudflared，恒为 `true`；
+- `tunnel.attach.supported = 能找到某个内核 kctl`（`ARGO_KERNEL_KCTL` / `ARGO_KERNEL_DIR` /
+  `/opt/<project>/kctl.sh`）；`server.node.set-endpoint` 是否真的支持，在 attach 当时再探，
+  不支持就返回 `UNSUPPORTED(3)`。
 
 ## 4. PCC 侧四个固定落点（照四内核同款）
 
@@ -136,8 +148,15 @@ pcc.tunnel.stop    → kctl.sh tunnel stop --json
 
 ## 5. 域名 → 订阅链路（sync 到底写什么）
 
-argo **不生成订阅正文**。`sync` 做的是"把域名这个事实原子地交出去"：
+argo **不生成订阅正文**。`sync` 做的是"把域名这个事实原子地交出去"。
 
+顺序是**节点 → 快照 → hook**（先让内核改完，才推进订阅快照；任一节点失败则快照停在上一份）：
+
+0. **已 attach 的节点**：对 `attachments.list` 里 `synced_domain != 当前域名` 的节点，
+   依次调用内核契约命令 `server node set-endpoint --name N --server DOMAIN --sni DOMAIN --port P --json`；
+   成功后把该行的 `synced_domain` 更新为当前域名（幂等：域名没变不会重复调）。
+   失败 → 当前节点记 `sync_failed`，已改成功的节点**尽力回退**到上一个域名，快照不推进，
+   `status.stale=true` + `status.sync.failed=true` + 失败原因，退出码 1；
 1. 写 `/var/lib/argo/subscription/argo-domain.json`：
 
 ```json
@@ -217,3 +236,116 @@ argo 的默认动作：**不自动启动 quick**（装完是 `intent=stopped`，
 
 PCC 分发本项目时 **必须整目录同步**（`kctl.sh` 依赖 `lib/*.sh`），不能只拷单文件；
 与四个内核的 `vendor/kctl/<project>/` 不同，这里是 `vendor/argo/`（整目录）。
+
+## 9. 入口层：支持矩阵、origin 参数与 attach 流程
+
+### 9.1 cloudflared 能传什么
+
+| 传输 | 走 cloudflared | 说明 |
+|---|---|---|
+| HTTP / HTTPS | ✅ | 命名隧道 `http://127.0.0.1:PORT`；临时隧道 `--url` 本身就是 http |
+| WebSocket | ✅ | HTTP 之上，最常用（VLESS/VMess/Trojan + ws） |
+| gRPC / gRPC-web | ✅ | HTTP/2 之上（需服务端支持） |
+| HTTPUpgrade / XHTTP | ✅（HTTP 系） | 属 HTTP 语义；**需真机实测**，离线无法证明 |
+| 裸 TCP（无 HTTP 封装） | ⚠️ 仅 `tcp://` + `cloudflared access tcp` | 客户端要装 cloudflared，不适合普通用户 |
+| UDP / QUIC | ❌ | Hysteria2 / TUIC / WireGuard 全部不能走 CDN |
+| Reality（裸 TCP + 伪装 TLS） | ❌ | 需要直连服务器 IP，CDN 会截断 |
+
+### 9.2 四内核配合矩阵
+
+| 内核 | 可挂 Argo 的节点形态 | 关键参数 | attach 支持 |
+|---|---|---|---|
+| **xray** | `vless-ws`、`vmess-ws`、`trojan-ws`、`vless-xhttp` | `server=Argo域名`、`sni=Argo域名`、`port=443`、`path` | ✅（Reality 档不支持） |
+| **mihomo** | `vless-ws`、`trojan-ws`、CDN 档（`cdn-v-ws`/`cdn-t-ws`） | `FRONT_DOMAIN=Argo域名`、host/path | ✅ |
+| **sing-box** | `vless` + `transport=ws` | `transport=ws`、`tr_path`、`server_name=Argo域名` | ✅ |
+| **hysteria2** | ❌ 无 | — | ❌ 直接返回 `UNSUPPORTED(3)` |
+
+### 9.3 origin 参数化（内核入站 → Argo 入口）
+
+```
+kctl.sh tunnel start --tunnel quick --origin-port 18080 --origin-proto http --origin-host 127.0.0.1 --json
+kctl.sh tunnel start --tunnel named --token "$T" --domain tunnel.example.com --origin-port 18081 --json
+```
+
+- `--origin-port` 与 `--port` 是**同一个端口**（内核本地入站），同时给且不一致 → 退出码 2；
+- quick：`--url <origin>`；named：显式给过 origin（`ORIGIN_EXPLICIT=1`）才加 `--url <origin>`，
+  用本地 ingress 覆盖 dashboard 的远端 ingress；没给过则行为与旧版完全一致；
+- `argo.conf` 落 `ORIGIN_PORT/ORIGIN_PROTO/ORIGIN_HOST/ORIGIN_EXPLICIT`；
+- `status.data.origin = {port,proto,host,url}`；`capabilities.commands["tunnel.origin"]` 恒为 true。
+
+### 9.4 attach：内核侧需要补的契约命令
+
+Argo **不直接改内核配置**。它唯一会调用的是：
+
+```bash
+<kernel>/kctl.sh server node set-endpoint   --name <node_key> --server <argo-domain> --sni <argo-domain> --port <443> --json
+```
+
+内核侧要补两件事（协议约定，schema 1 信封不变）：
+
+1. 实现 `server node set-endpoint`：把该节点的 `server`、`sni`（以及 host/server_name）
+   改到给定域名与端口，成功返回 `{"ok":true,...}`；
+2. 在 `capabilities --json` 的 `commands` 里声明能力：
+
+```json
+{"commands":{"server.node.set-endpoint":{"supported":true,"since":1}}}
+```
+
+不支持时请明确返回 `{"supported":false,"reason":"..."}` 或退出码 `3`；Argo 的映射：
+
+| 内核返回 | Argo `tunnel attach` | 是否写 attachments / journal |
+|---|---|---|
+| `ok:true` / 退出 0 | 0 成功 | 写 `attachments.list` + journal `node_attach` |
+| capabilities 声明 `supported:false` / 未声明 | **3 `UNSUPPORTED`（不调用 set-endpoint）** | 只写 `node_attach_failed` |
+| 退出 3 / code `UNSUPPORTED`/`UNKNOWN_COMMAND` | 3 | 同上 |
+| 其他错误 | 1 `ATTACH_FAILED` | 同上 |
+| 超时（默认 20s） | 6 `KERNEL_TIMEOUT` | 同上 |
+
+```json
+// 成功：journal 事件（额外字段）
+{"ts":"…","event":"node_attach","code":"OK","message":"node endpoint pointed to argo domain",
+ "from":"","to":"tunnel.example.com",
+ "node":"node1","project":"xray","server":"tunnel.example.com","sni":"tunnel.example.com","port":443}
+```
+
+`attachments.list` 每行 6 个 TAB 字段：`node  project  server  sni  port  synced_domain`；
+域名变更后 `tunnel sync` 只回写 `synced_domain != 当前域名` 的行（幂等）。
+
+### 9.5 域名变更 → 同步链路（PCC 要能展示）
+
+```
+域名变化（quick 重建 / named 换域名）
+   └─ health 60s 比对 / start / 手动 sync
+        └─ tunnel sync
+             ├─ 0) 逐节点 set-endpoint（失败：回退已改节点 → sync_failed → stale=true，退出 1）
+             ├─ 1) 原子写 argo-domain.json（先备份 .prev）
+             └─ 2) SYNC_HOOK（可选；失败同样回滚）
+```
+
+`status.data` 现在包含：
+
+```jsonc
+{
+  "origin": {"port": 18080, "proto": "http", "host": "127.0.0.1", "url": "http://127.0.0.1:18080"},
+  "stale": true,                                  // 域名超时 或 上次 sync 失败
+  "sync": {"failed": true, "error": "KERNEL_REFUSED: …", "attachments": 2, "updated_at": "…"},
+  "attachments": [{"node":"node1","project":"xray","port":443,"synced_domain":"..."}],
+  "attachments_count": 2,
+  "last_error": {"code":"KERNEL_REFUSED","message":"…","ts":"…"}
+}
+```
+
+PCC 展示建议：
+- "节点 → Argo 入口"显示为**挂载关系**（节点 ID + 隧道 ID），不复制节点配置；
+- 徽标同时看 `domain` + `stale` + `sync.failed`；失败时把 `sync.error` 原样展示；
+- 选 hysteria2/Reality 时 UI 直接提示"不能走 CDN"（attach 对 hysteria2 返回 3）。
+
+### 9.6 离线验收（本机可跑，不需要 root/网络/cloudflared）
+
+```bash
+bash tests/smoke.sh          # 隧道生命周期 + 域名变更 + 回滚
+bash tests/origin-attach.sh  # ①origin 进 url ②attach argv ③不支持不调用 ④sync 逐个回写 ⑤失败保 .prev + stale
+```
+
+真机还要补的验证（离线无法替代）：真实 cloudflared 的 gRPC/XHTTP 行为、named+`--url`
+是否按版本覆盖远端 ingress、内核实现 set-endpoint 后的端到端连通性。
