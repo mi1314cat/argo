@@ -65,6 +65,23 @@ tunnel_pid() {
   fi
 }
 
+# 当前作用域内的 cloudflared 进程。
+# 历史坑：以前无条件 `pkill -f "cloudflared .*$ARGO_STATE"`，
+# 多隧道下 default 作用域会连 tunnels/<name> 的进程一起杀掉（路径前缀重叠）。
+argo_scope_cloudflared_pids() {
+  local p cmd
+  for p in $(pgrep -f "cloudflared .*$ARGO_STATE" 2>/dev/null); do
+    [ -n "$p" ] || continue
+    if [ "$ARGO_TUNNEL_NAME" = "default" ]; then
+      cmd=$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null || true)
+      case "$cmd" in
+        *"$ARGO_TUNNELS_DIR/"*) continue ;;
+      esac
+    fi
+    printf '%s\n' "$p"
+  done
+}
+
 # ------------------------------------------------------------
 # supervisor 控制
 # ------------------------------------------------------------
@@ -114,7 +131,10 @@ sup_stop() {
     kill -KILL "$pid" 2>/dev/null || true
   fi
   # 兜底：任何还挂着本 state 目录的 cloudflared
-  pkill -f "cloudflared .*$ARGO_STATE" 2>/dev/null || true
+  local _p
+  for _p in $(argo_scope_cloudflared_pids); do
+    kill -TERM "$_p" 2>/dev/null || true
+  done
   rm -f "$ARGO_PID_FILE" "$ARGO_STATE/STOP" 2>/dev/null || true
   state_set SUPERVISOR_PID ""
   state_set CF_PID ""
@@ -253,15 +273,17 @@ tunnel_start() {
       domain_record "$domain" "quick" || changed=1
       state_set DOMAIN_AT "$(argo_utc)"
       journal_add "domain_obtained" "OK" "quick tunnel ready" "" "$domain"
-      # 首次拿到或变更 → 立刻回写一次订阅 + 已挂载节点（契约 §4.2）
+      # 首次拿到或变更 → 立刻回写一次订阅 + 已挂载节点/服务（契约 §4.2）
       ARGO_SYNC_QUIET=1 tunnel_sync >/dev/null 2>&1 && sync_ok=1
+      argo_tunnels_index_write >/dev/null 2>&1 || true
       if ! domain_probe "$domain" "$(conf_get PROBE_PATH "$ARGO_DEF_PROBE_PATH")"; then
         journal_add "domain_probe" "PROBE_FAILED" "probe http=${ARGO_PROBE_CODE:-000}" "" "$domain"
       fi
-      ARGO_OUT_DATA=$(printf '{"mode":"quick","running":true,"supervisor":%s,"domain":%s,"port":%s,"origin":{"port":%s,"proto":%s,"host":%s,"url":%s},"domain_changed":%s,"synced":%s}' \
+      ARGO_OUT_DATA=$(printf '{"mode":"quick","running":true,"supervisor":%s,"domain":%s,"port":%s,"origin":{"port":%s,"proto":%s,"host":%s,"url":%s},"domain_changed":%s,"synced":%s' \
         "$(jstr "$sup")" "$(jstr "$domain")" "$(jnum "$port")" \
         "$(jnum "$origin_port")" "$(jstr "$origin_proto")" "$(jstr "$origin_host")" "$(jstr "$origin_url")" \
         "$(jbool "$changed")" "$(jbool "$sync_ok")")
+      ARGO_OUT_DATA="${ARGO_OUT_DATA},\"name\":$(jstr "$ARGO_TUNNEL_NAME"),\"tunnel\":$(jstr "$ARGO_TUNNEL_NAME")}"
       return 0
     fi
     journal_add "start_failed" "DOMAIN_TIMEOUT" "quick tunnel gave no domain in ${timeout}s"
@@ -281,10 +303,12 @@ tunnel_start() {
   else
     journal_add "domain_missing" "OK" "named tunnel 域名未配置（argo.conf DOMAIN 或 --domain）"
   fi
-  ARGO_OUT_DATA=$(printf '{"mode":"named","running":true,"supervisor":%s,"domain":%s,"port":%s,"origin":{"port":%s,"proto":%s,"host":%s,"url":%s},"domain_changed":%s,"synced":%s}' \
+  argo_tunnels_index_write >/dev/null 2>&1 || true
+  ARGO_OUT_DATA=$(printf '{"mode":"named","running":true,"supervisor":%s,"domain":%s,"port":%s,"origin":{"port":%s,"proto":%s,"host":%s,"url":%s},"domain_changed":%s,"synced":%s' \
     "$(jstr "$sup")" "$(jstr "$domain")" "$(jnum "$port")" \
     "$(jnum "$origin_port")" "$(jstr "$origin_proto")" "$(jstr "$origin_host")" "$(jstr "$origin_url")" \
     "$(jbool "$changed")" "$(jbool "$sync_ok")")
+  ARGO_OUT_DATA="${ARGO_OUT_DATA},\"name\":$(jstr "$ARGO_TUNNEL_NAME"),\"tunnel\":$(jstr "$ARGO_TUNNEL_NAME")}"
   return 0
 }
 
@@ -298,7 +322,7 @@ tunnel_stop() {
   state_set INTENT "stopped"
   state_set STOPPED_AT "$(argo_utc)"
   journal_add "stop" "OK" "tunnel stopped"
-  ARGO_OUT_DATA="{\"running\":false,\"unit_state\":\"$(tunnel_unit_state)\",\"previous_pid\":$(jnum "${pid:-0}")}"
+  ARGO_OUT_DATA="{\"running\":false,\"unit_state\":\"$(tunnel_unit_state)\",\"previous_pid\":$(jnum "${pid:-0}"),\"name\":$(jstr "$ARGO_TUNNEL_NAME")}"
   return 0
 }
 
@@ -330,6 +354,7 @@ tunnel_status() {
   local ec em et sup bin port sync_at journal_n next_retry now gen
   local origin_port origin_proto origin_host origin_url
   local attach_n sync_failed sync_error
+  local tunnels_json links_json tunnels_n links_n tn
 
   running=$(tunnel_running)
   unit_state=$(tunnel_unit_state)
@@ -377,6 +402,16 @@ tunnel_status() {
     "$(jstr_or_null "$(state_get SYNC_DOMAIN "")")" "$(jbool "$sync_failed")" "$(jstr "$sync_error")" \
     "$(jnum "$attach_n")" "$(attach_json_array)" "$(jnum "$attach_n")" "$(jnum "$journal_n")" \
     "$(jstr_or_null "$bin")" "$(jstr "$ARGO_UNIT")")
+
+  # ---- 多隧道聚合 + 挂载关系（PCC 直接渲染"谁挂在哪条隧道上"）----
+  # links 是跨隧道的事实：先把旧 attachments.list 迁移补齐（幂等，只补缺的行）
+  for tn in $(tunnel_names_all); do
+    links_from_attachments "$tn" >/dev/null 2>&1 || true
+  done
+  tunnels_json=$(tunnels_json_array); tunnels_n=$(tunnel_count_all)
+  links_json=$(links_json_array); links_n=$(links_count)
+  ARGO_OUT_DATA=$(argo_json_append "$ARGO_OUT_DATA" \
+    "\"tunnels\":$tunnels_json,\"tunnels_count\":$(jnum "$tunnels_n"),\"links\":$links_json,\"links_count\":$(jnum "$links_n"),\"links_source\":\"links.json\"")
   return 0
 }
 
@@ -454,12 +489,15 @@ tunnel_sync() {
       journal_add "sync_failed" "${SYNC_ATTACH_CODE:-ATTACH_FAILED}" \
         "node attach failed; kept previous domain" "" "$domain" \
         "\"node\":$(jstr "$SYNC_ATTACH_FAILED_NODE"),\"project\":$(jstr "$SYNC_ATTACH_FAILED_PROJECT"),\"server\":$(jstr "$domain"),\"kept_domain\":$(jstr_or_null "$kept_snap"),\"reason\":$(jstr "${SYNC_ATTACH_REASON:-unknown}"),\"reverted\":$(jbool "$SYNC_ATTACH_REVERTED")"
+      links_sync_apply "$domain" 0 "${SYNC_ATTACH_REASON:-node attach failed}" || true
       ARGO_OUT_DATA=$(printf '{"synced":false,"changed":false,"reason":%s,"node":%s,"project":%s,"domain":%s,"kept_domain":%s,"target":%s,"reverted":%s,"attachments":{"total":%s,"attempted":%s,"applied":%s}}' \
         "$(jstr "${SYNC_ATTACH_CODE:-ATTACH_FAILED}")" "$(jstr "$SYNC_ATTACH_FAILED_NODE")" \
         "$(jstr "$SYNC_ATTACH_FAILED_PROJECT")" "$(jstr "$domain")" \
         "$(jstr_or_null "$kept_snap")" "$(jstr "$target")" \
         "$(jbool "$SYNC_ATTACH_REVERTED")" "$(jnum "$attach_n")" \
         "$(jnum "$attach_attempted")" "$(jnum "$SYNC_ATTACH_APPLIED_COUNT")")
+      ARGO_OUT_DATA=$(argo_json_append "$ARGO_OUT_DATA" \
+        "\"tunnel\":$(jstr "$ARGO_TUNNEL_NAME"),\"links\":${LINKS_SYNC_JSON:-[]},\"links_updated\":$(jnum "${LINKS_UPDATED:-0}"),\"links_skipped\":$(jnum "${LINKS_SKIPPED:-0}"),\"links_failed\":$(jnum "${LINKS_FAILED:-0}")")
       return 1
     fi
     state_set SYNC_FAILED "0"
@@ -469,6 +507,10 @@ tunnel_sync() {
         "\"applied\":$(jnum "$attach_attempted"),\"nodes\":$(jstr "$SYNC_ATTACH_APPLIED")"
     fi
   fi
+
+  # ---- 挂载关系：逐条更新（kernel-node 已由内核回写；local-service 只动 links）----
+  # 结果逐条给 updated/skipped/reason，PCC 不用自己推断"谁有没有跟上域名"。
+  links_sync_apply "$domain" 1 "" || true
 
   # 幂等判据：语义字段一致就算没变（不看时间戳，避免"永远 changed"）
   old_domain=""
@@ -482,6 +524,8 @@ tunnel_sync() {
     ARGO_OUT_DATA=$(printf '{"synced":true,"changed":false,"domain":%s,"mode":%s,"target":%s,"path":%s,"attachments_applied":%s,"updated_at":%s}' \
       "$(jstr "$domain")" "$(jstr "$mode")" "$(jstr "$target")" "$(jstr "$ARGO_SUB_FILE")" \
       "$(jnum "$attach_attempted")" "$(jstr_or_null "$(state_get SYNC_AT "")")")
+    ARGO_OUT_DATA=$(argo_json_append "$ARGO_OUT_DATA" "\"tunnel\":$(jstr "$ARGO_TUNNEL_NAME"),\"links\":${LINKS_SYNC_JSON:-[]},\"links_updated\":$(jnum "${LINKS_UPDATED:-0}"),\"links_skipped\":$(jnum "${LINKS_SKIPPED:-0}"),\"links_failed\":$(jnum "${LINKS_FAILED:-0}")")
+    argo_tunnels_index_write >/dev/null 2>&1 || true
     return 0
   fi
 
@@ -545,6 +589,8 @@ JSON
   ARGO_OUT_DATA=$(printf '{"synced":true,"changed":true,"domain":%s,"mode":%s,"target":%s,"path":%s,"previous_domain":%s,"attachments_applied":%s,"updated_at":%s}' \
     "$(jstr "$domain")" "$(jstr "$mode")" "$(jstr "$target")" "$(jstr "$ARGO_SUB_FILE")" \
     "$(jstr_or_null "$old_domain")" "$(jnum "$attach_attempted")" "$(jstr "$(state_get SYNC_AT "")")")
+  ARGO_OUT_DATA=$(argo_json_append "$ARGO_OUT_DATA" "\"tunnel\":$(jstr "$ARGO_TUNNEL_NAME"),\"links\":${LINKS_SYNC_JSON:-[]},\"links_updated\":$(jnum "${LINKS_UPDATED:-0}"),\"links_skipped\":$(jnum "${LINKS_SKIPPED:-0}"),\"links_failed\":$(jnum "${LINKS_FAILED:-0}")")
+  argo_tunnels_index_write >/dev/null 2>&1 || true
   return 0
 }
 
@@ -675,11 +721,11 @@ argo_rotate_log() {
 # 卸载后不得留残余进程（契约验收第 7 条）
 argo_kill_leftovers() {
   local n=0 p
-  for p in $(pgrep -f "cloudflared .*$ARGO_STATE" 2>/dev/null); do
+  for p in $(argo_scope_cloudflared_pids); do
     kill -TERM "$p" 2>/dev/null && n=$((n + 1))
   done
   sleep 1
-  for p in $(pgrep -f "cloudflared .*$ARGO_STATE" 2>/dev/null); do
+  for p in $(argo_scope_cloudflared_pids); do
     kill -KILL "$p" 2>/dev/null || true
   done
   printf '%s' "$n"

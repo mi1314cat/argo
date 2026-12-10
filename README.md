@@ -1,9 +1,12 @@
-# argo —— Cloudflare 隧道管理（带保活、状态与可回滚的域名回写）
+# argo —— Cloudflare 隧道管理（多隧道 / 多入口 ingress / 挂载关系，带保活与可回滚的域名回写）
 
 把机器上的一个本地端口，通过 **Cloudflare Tunnel** 暴露成一个公网域名，并且管好它：
 进程会被拉起、域名变了会自动回写、每一步都有 journal、失败可以回滚。
 
 适合搭配自建代理内核使用（把 ws/http 入站挂到 CDN 域名上），也适合任何"需要稳定隧道"的场景。
+一台机器可以有多条隧道（`--name`，一个名字 = 一个 cloudflared 进程），每条隧道又能用
+**多条 ingress**（hostname → 本地端口）把多个内核节点/内网服务挂上去；
+"谁挂在哪条隧道上、当前域名是什么"由 `links.json` + `status`/`tunnels` 直接给出。
 
 ```
 cloudflared ◄──systemd(Restart=always)── argo(本项目) ──HTTP──► 127.0.0.1:<本地端口>
@@ -46,11 +49,16 @@ bash install.sh --yes
 | `version --json` | 版本、路径、cloudflared 是否就绪、守护类型 |
 | `capabilities --json` | 能力表；`supported` 是真实判据，缺依赖时带 `reason` |
 | `status --json` | `running / domain / uptime_s / last_error / reconnects / stale / origin` |
-| `tunnel start [--tunnel quick\|named] [--token T\|--creds P] [--domain D] [--origin-port N] [--origin-proto http\|https] --json` | 起隧道；`--origin-*` 指定被穿透的本地端口 |
+| `tunnel start [--name <t>] [--tunnel quick\|named] [--token T\|--creds P] [--domain D] [--origin-port N] [--origin-proto http\|https] --json` | 起隧道（`--name` 缺省 default）；`--origin-*` 指定被穿透的本地端口；非默认隧道必须 named |
 | `tunnel stop / restart --json` | 停止 / 重启（stop 幂等） |
 | `tunnel domain --json` | 当前公网域名（临时隧道会变，因此必须可查） |
-| `tunnel sync --json` | 把当前域名幂等回写到订阅快照与已挂载的对象；失败自动恢复上一份 |
-| `tunnel attach --node N --project <kernel> [--port 443] --json` | 请内核把某个节点的 server/sni 指到当前域名（内核不支持时返回 `UNSUPPORTED`） |
+| `tunnel sync [--name <t>] --json` | 把当前域名幂等回写到订阅快照与已挂载对象；**逐条**给 `links[].status/reason`；失败自动恢复上一份 |
+| `tunnel attach --node N --project <kernel> [--name <t>] [--port 443] --json` | 请内核把某个节点的 server/sni 指到当前域名（内核不支持时返回 `UNSUPPORTED`） |
+| `tunnel attach --kind local-service --service http://127.0.0.1:8080 --host svc.example.com --json` | 把任意内网服务挂到隧道（同时建一条 ingress 路由） |
+| `tunnels list --json` | 所有隧道：`name/mode/domain/state/uptime_s/reconnects/stale/origin/hosts` |
+| `route add\|list\|remove --name <t> --host a.example.com --origin-port N [--path /x] --json` | 一条隧道多条 ingress；`--static-dir` 开可选静态伪装页（默认关） |
+| `links list --json` | 跨隧道的挂载关系：`kind(kernel-node\|local-service)/ref/tunnel/host/synced_domain` |
+| `status --json` | 除旧字段外，新增 `tunnels[]` 与 `links[]`（Web 端联动隧道/节点状态） |
 | `tunnel rollback --json` | 回到上一份可用域名/快照 |
 | `journal [--limit N] --json` | 最近事件（默认保留 200 条） |
 
@@ -77,11 +85,12 @@ bash install.sh --yes
 kctl.sh                  # 唯一机器接口
 install.sh               # 安装/卸载（cloudflared + unit + timer）
 panel/menu.sh            # 终端面板（只调 kctl.sh）
-lib/                     # common/json/state/domain/tunnel/kernel/supervise/run
+lib/                     # common/json/state/domain/tunnel/kernel/tunnels/links/supervise/run
 docs/PROJECT.md          # 项目边界与状态机
 docs/PCC-INTEGRATION.md  # 与外部系统的接口约定（含 manifest/probe 示例）
 docs/MAINTAINER.md       # 维护指引与已知坑
-tests/                   # 离线自检
+# 多隧道设计与验收：handoff/design-2026-12-09/ARGO-MULTI-TUNNEL.md
+tests/                   # 离线自检（smoke / origin-attach / multi-tunnel）
 ```
 
 ## 测试
@@ -89,5 +98,6 @@ tests/                   # 离线自检
 ```bash
 bash tests/smoke.sh          # 49 项：JSON 合法性、退出码、幂等、域名变更→sync、回滚、停止无残余
 bash tests/origin-attach.sh  # 62 项：origin 进 url、attach argv、不支持不调用、sync 逐节点回写、失败保 .prev
+bash tests/multi-tunnel.sh   # 120 项：多隧道列表、ingress 路由/静态页、links 两类挂载、逐条 sync、坏输入
 bash install.sh --yes --dry-run
 ```

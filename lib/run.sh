@@ -61,8 +61,20 @@ case "$MODE" in
     args+=(--url "$ORIGIN_URL" --protocol "$PROTO" --loglevel info)
     ;;
   named)
+    # ---- ingress（模型①：一条隧道多 hostname）----
+    # route add / attach --kind local-service 会生成 $ARGO_INGRESS_FILE；
+    # 只有**本地管理**的隧道（有 credentials 文件）才会真正吃这份配置——
+    # 纯 token 的隧道 ingress 在 Cloudflare 侧（remote），本地 config 会被忽略，
+    # 因此这里不强制加 --config（ARGO_INGRESS_FORCE=1 可强制）。
+    INGRESS_USED=0
+    if [ -s "${ARGO_INGRESS_FILE:-}" ]; then
+      if { [ -n "$CREDS" ] && [ -f "$CREDS" ]; } || [ "${ARGO_INGRESS_FORCE:-0}" = "1" ]; then
+        INGRESS_USED=1
+        args+=(--config "$ARGO_INGRESS_FILE")
+      fi
+    fi
     # 显式指定过 origin 才加 --url；否则行为与旧版完全一致（走 dashboard ingress）
-    if [ "$ORIGIN_EXPLICIT" = "1" ]; then
+    if [ "$INGRESS_USED" != "1" ] && [ "$ORIGIN_EXPLICIT" = "1" ]; then
       args+=(--url "$ORIGIN_URL")
     fi
     if [ -n "$CREDS" ] && [ -f "$CREDS" ]; then
@@ -86,6 +98,7 @@ if [ "${ARGO_DRY_RUN:-0}" = "1" ]; then
   # 只暴露"有无 token"，绝不打印 token 本身
   printf 'MODE=%s PORT=%s PROTO=%s CREDS=%s PROBE=%s\n' "$MODE" "$PORT" "$PROTO" "${CREDS:-none}" "$PROBE_PATH"
   printf 'ORIGIN=%s EXPLICIT=%s\n' "$ORIGIN_URL" "$ORIGIN_EXPLICIT"
+  printf 'TUNNEL=%s INGRESS=%s USED=%s\n' "${ARGO_TUNNEL_NAME:-default}" "${ARGO_INGRESS_FILE:-none}" "${INGRESS_USED:-0}"
   printf 'CMD: %s' "$BIN"
   printf ' %q' "${args[@]}"
   printf '\n'

@@ -288,11 +288,14 @@ tunnel_attach() {
     # 内核已经改成功了：附件表写失败只能降级提示，不能反过来说"没挂上"
     local reg_warn=""
     attach_put "$node" "$project" "$server" "$server" "$port" "$server" || reg_warn="STATE_WRITE_FAILED"
+    # 挂载关系（跨隧道视图）：节点 ↔ 隧道 ↔ 域名；named 隧道顺带补 ingress
+    links_after_kernel_attach "$project" "$node" "$ARGO_TUNNEL_NAME" "$server" "$port" || true
     journal_add "node_attach" "OK" "node endpoint pointed to argo domain" "" "$server" \
       "\"node\":$(jstr "$node"),\"project\":$(jstr "$project"),\"server\":$(jstr "$server"),\"sni\":$(jstr "$server"),\"port\":$(jnum "$port")$( [ -n "$reg_warn" ] && printf ',\"warning\":%s' "$(jstr "$reg_warn")" )"
     last_error_clear
-    ARGO_OUT_DATA=$(printf '{"attached":true,"node":%s,"project":%s,"server":%s,"sni":%s,"port":%s,"synced":true,"journal":"node_attach"%s}' \
-      "$(jstr "$node")" "$(jstr "$project")" "$(jstr "$server")" "$(jstr "$server")" "$(jnum "$port")" \
+    ARGO_OUT_DATA=$(printf '{"attached":true,"kind":"kernel-node","node":%s,"project":%s,"ref":%s,"tunnel":%s,"host":%s,"server":%s,"sni":%s,"port":%s,"synced":true,"journal":"node_attach"%s}' \
+      "$(jstr "$node")" "$(jstr "$project")" "$(jstr "$project:$node")" "$(jstr "$ARGO_TUNNEL_NAME")" "$(jstr "$server")" \
+      "$(jstr "$server")" "$(jstr "$server")" "$(jnum "$port")" \
       "$( [ -n "$reg_warn" ] && printf ',"warning":%s' "$(jstr "$reg_warn")" )")
     return 0
   fi

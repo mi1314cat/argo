@@ -3,6 +3,8 @@
 > 目标读者：改 PCC 的人、改 argo 的人。
 > 契约原文：`handoff/design-2026-12-09/ARGO-NEW-PROJECT-CONTRACT.md`。
 > 一句话：**PCC 不需要改代码逻辑，只要加一个 manifest、一个 probe、一个 MCP 工具，就能接管 argo。**
+> 多隧道 / 挂载关系（`tunnels`、`links`、`route`）见 §10；设计报告
+> `handoff/design-2026-12-09/ARGO-MULTI-TUNNEL.md`。
 
 ## 1. 铁律
 
@@ -28,7 +30,11 @@
 | `kctl.sh tunnel sync --json` | `cmd_tunnel sync` | `synced/changed/domain/target/path/previous_domain/updated_at` | **是** |
 | `kctl.sh journal [--limit N] --json` | `cmd_journal` | `keep/total/count/events[]` | 是 |
 | （扩展）`tunnel rollback --json` | `cmd_tunnel rollback` | `rolled_back/domain/previous/path` | 否 |
-| （扩展）`health --json` | 定时器调用 | `running/mode/domain/domain_changed/restarted/actions/reconnects` | 否 |
+| （扩展）`health [--name <t>|--all] --json` | 定时器调用 | `running/mode/domain/domain_changed/restarted/actions/reconnects` | 否 |
+| （扩展）`tunnels list --json` | `cmd_tunnels` | `count/tunnels[{name,mode,domain,state,origin,uptime_s,reconnects,stale,hosts,routes}]` | 是 |
+| （扩展）`route add\|list\|remove --name <t> …` | `cmd_route` | `routes[{host,path,origin_port,origin:{proto,host,url},service,static,static_dir}]`、`config`、`ingress_managed` | add/remove 幂等 |
+| （扩展）`links list --json` | `cmd_links` | `count/links[{kind,ref,tunnel,host,path,origin_port,origin,synced_domain,domain}]` | 是 |
+| （扩展）`tunnel attach --kind local-service …` | `cmd_tunnel attach` | `attached/kind/ref/tunnel/host/path/origin/route_added` | 是（同 ref 覆盖） |
 
 统一信封：
 
@@ -349,3 +355,116 @@ bash tests/origin-attach.sh  # ①origin 进 url ②attach argv ③不支持不�
 
 真机还要补的验证（离线无法替代）：真实 cloudflared 的 gRPC/XHTTP 行为、named+`--url`
 是否按版本覆盖远端 ingress、内核实现 set-endpoint 后的端到端连通性。
+
+
+## 10. 多隧道与挂载关系（schema 2 扩展）
+
+> 设计理由、模型对比与自测见 `handoff/design-2026-12-09/ARGO-MULTI-TUNNEL.md`。
+
+### 10.1 一句话
+
+**一个名字 = 一条隧道 = 一个 cloudflared 进程**（`--name`，缺省 `default`）；
+每条命名隧道内部用**多条 ingress**（hostname → 本地端口）承载多个服务；
+跨隧道的 `links` 表把"内核节点 / 内网服务 ↔ 隧道 ↔ 域名"显式化。
+default 沿用旧路径/旧单元/旧输出字段，**旧 PCC 零改动**。
+
+### 10.2 PCC 直接消费的三个出口
+
+```
+kctl.sh tunnels list --json   # 所有隧道 + 状态（Web 端"隧道列表/状态灯"）
+kctl.sh status --json         # 已含 tunnels[] 与 links[]（联动节点/服务状态）
+kctl.sh links list --json     # 只取挂载关系（"谁挂在哪条隧道上"）
+```
+
+`status.data` 新增：
+
+```jsonc
+{
+  "tunnels": [{"name":"home","mode":"named","domain":"t.example.com","state":"running",
+               "uptime_s":3600,"reconnects":0,"stale":false,
+               "origin":{"port":8080,"proto":"http","host":"127.0.0.1","url":"http://127.0.0.1:8080"},
+               "hosts":["node1.example.com","svc.example.com"],"routes":2,"unit":"argo-tunnel@home.service"}],
+  "tunnels_count": 2,
+  "links": [{"kind":"kernel-node","ref":"xray:node1","tunnel":"home",
+             "host":"t.example.com","path":"/","origin_port":443,
+             "origin":{"proto":"http","host":"127.0.0.1","url":"http://127.0.0.1:443"},
+             "service":null,"static_dir":null,
+             "synced_domain":"t.example.com","domain":"t.example.com","updated_at":"…"}],
+  "links_count": 2,
+  "links_source": "links.json"
+}
+```
+
+渲染建议：
+
+- 隧道卡片 = `tunnels[]` 一条（`state` 做灯：running 绿 / stopped 灰，`stale:true` 黄点，
+  `reconnects` 计数、`uptime_s` 做"已运行"）；
+- 挂载关系图 = `links[]`：左列 `ref`（`xray:node1` / `svc:nas`），中间 `tunnel`，右列
+  `domain`+`host`；`kind` 决定图标与文案（内核节点 / 内网服务）；
+- 域名刷新徽标 = 每条 link 的 `synced_domain` 与所在隧道 `domain` 比：不等 ⇒ 该条没跟上。
+
+### 10.3 写操作（PCC 加动作即可，语义与命令行一致）
+
+```jsonc
+{"id":"tunnels",   "argv":["tunnels","list"],  "risk":"low"}
+{"id":"links",     "argv":["links","list"],    "risk":"low"}
+{"id":"route_add", "argv":["route","add","--name","{tunnel}","--host","{host}",
+                           "--origin-port","{port}","--path","{path}"], "risk":"medium"}
+{"id":"attach_svc","argv":["tunnel","attach","--kind","local-service","--name","{tunnel}",
+                           "--service","{service}","--host","{host}"], "risk":"medium"}
+{"id":"route_del", "argv":["route","remove","--name","{tunnel}","--host","{host}"], "risk":"high"}
+```
+
+参数校验在 argo 侧（缺 host/端口、非法 path、quick 隧道加 ingress → 2/3），
+PCC 只按退出码分支即可，不要自己拼 ingress 文件。
+
+### 10.4 sync 的逐条结果（回答"临时域名换了，客户端配置都换了吗"）
+
+`tunnel sync [--name <t>] --json` 现在返回：
+
+```jsonc
+{"synced":true,"changed":true,"domain":"t2.example.com","tunnel":"home",
+ "links":[{"kind":"kernel-node","ref":"xray:node1","tunnel":"home","host":"t2.example.com",
+           "status":"updated","reason":null,"synced_domain":"t2.example.com"},
+          {"kind":"local-service","ref":"svc:nas","tunnel":"home","status":"updated",
+           "reason":null,"synced_domain":"t2.example.com"},
+          {"kind":"kernel-node","ref":"mihomo:cdn","tunnel":"other",
+           "status":"skipped","reason":"other-tunnel","synced_domain":"o.example.com"}],
+ "links_updated":2,"links_skipped":1,"links_failed":0}
+```
+
+- `kernel-node`：真调内核 `server node set-endpoint`（失败 → `failed` + 原因，快照不推进）；
+- `local-service`：**只更新 links**（它没有内核配置），`status=updated`；
+- 其它隧道的条目：`skipped/other-tunnel`；
+- 幂等重复 sync：`skipped/already-synced`，不再重复调内核。
+
+同时维护两个"一次拿全"的文件：
+
+```
+/var/lib/argo/links.json                        # 挂载关系（物化视图）
+/var/lib/argo/subscription/tunnels.json         # 所有隧道 + 当前域名 + 同步时间
+/var/lib/argo/tunnels/<t>/subscription/argo-domain.json   # 每条命名隧道自己的域名快照
+```
+
+### 10.5 能力声明（PCC 按能力开关 UI，不要猜）
+
+```jsonc
+"tunnel.tunnels":  {"supported":true,"since":2}
+"tunnel.route":    {"supported":true,"since":2,
+                    "models":["one-tunnel-many-hostnames","multi-process"],
+                    "default_model":"one-tunnel-many-hostnames"}
+"tunnel.route.static":{"supported":true,"since":2,"default":false,
+                    "modes":["http_status:404","http://127.0.0.1:<port>"]}
+"tunnel.links":    {"supported":true,"since":2,"kinds":["kernel-node","local-service"],
+                    "path":"/var/lib/argo/links.json"}
+"tunnel.attach":   {"…":"…","kinds":["kernel-node","local-service"]}
+"tunnel.start":    {"…":"…","name":true,"default_name":"default","named_only_for_multi":true}
+```
+
+### 10.6 机器事实（PCC 不用知道，但排障要知道）
+
+- 命名隧道：`/var/lib/argo/tunnels/<name>/{state.env,routes.list,links 不在此,subscription/,…}`
+  与 `/etc/argo/tunnels/<name>/{argo.conf,token.env(0600),ingress.yml}`；
+- 单元：default `argo-tunnel.service`；命名 `argo-tunnel@<name>.service`（模板单元）；
+- `health` 默认仍只查 default；`health --all` 逐条（cron/PCC 定时均可）；
+- `ARGO_TUNNEL_NAME=<name>` 是子进程（`argo-run` / `supervise.sh`）唯一的作用域入口。

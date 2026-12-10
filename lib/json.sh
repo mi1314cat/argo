@@ -30,8 +30,19 @@ jbool() { if [ "${1:-0}" = "1" ]; then printf 'true'; else printf 'false'; fi; }
 # jnum <值> → 数字；非法给 0
 jnum() { if argo_is_uint "${1:-}" || [[ ${1:-} =~ ^-?[0-9]+$ ]]; then printf '%s' "$1"; else printf '0'; fi; }
 
-# null 或字符串
+# jstr_or_null <值> → null 或字符串
 jstr_or_null() { if [ -z "${1-}" ]; then printf 'null'; else jstr "$1"; fi; }
+
+# argo_json_append <data_json> <key:value 片段>
+# 在已构造好的 data 对象尾部追加字段（保持单行；data 必须是已闭合的 {...}）
+argo_json_append() {
+  local data="${1:-{\}}" frag="${2:-}"
+  [ -n "$frag" ] || { printf '%s' "$data"; return 0; }
+  case "$data" in
+    *\}) printf '%s,%s}' "${data%\}}" "$frag" ;;
+    *) printf '{%s,%s}' "${data#\{}" "$frag" ;;
+  esac
+}
 
 # ---------------- 信封 ----------------
 # 全局暂存：由调用方 emit_* 前设置

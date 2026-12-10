@@ -13,7 +13,8 @@
 #   /opt/argo/{kctl.sh,lib/*,bin/argo-run,bin/cloudflared,panel/menu.sh}
 #   /etc/argo/{argo.conf,token.env(0600)}   ← token 只走 EnvironmentFile，绝不进 argv
 #   /var/lib/argo/{state.env,journal.jsonl,cloudflared.log,subscription/...}
-#   /etc/systemd/system/{argo-tunnel.service,argo-health.service,argo-health.timer}
+#   /etc/systemd/system/{argo-tunnel.service,argo-tunnel@.service,argo-health.service,argo-health.timer}
+#   （argo-tunnel@.service 是模板单元：命名隧道 instance = argo-tunnel@<name>.service）
 
 set -uo pipefail
 
@@ -90,10 +91,19 @@ do_uninstall() {
     systemctl stop "$ARGO_HEALTH_SVC" 2>/dev/null || true
     systemctl stop "$ARGO_UNIT" 2>/dev/null || true
     systemctl disable "$ARGO_UNIT" 2>/dev/null || true
-    rm -f "/etc/systemd/system/$ARGO_UNIT" "/etc/systemd/system/$ARGO_HEALTH_SVC" "/etc/systemd/system/$ARGO_HEALTH_TIMER"
+    # 命名隧道实例（argo-tunnel@<name>.service）
+    local _inst
+    for _inst in "$ARGO_STATE_BASE"/tunnels/*/; do
+      [ -d "$_inst" ] || continue
+      _inst="${_inst%/}"; _inst="${_inst##*/}"
+      systemctl stop "argo-tunnel@${_inst}.service" 2>/dev/null || true
+      systemctl disable "argo-tunnel@${_inst}.service" 2>/dev/null || true
+    done
+    rm -f "/etc/systemd/system/$ARGO_UNIT" "/etc/systemd/system/argo-tunnel@.service" \
+          "/etc/systemd/system/$ARGO_HEALTH_SVC" "/etc/systemd/system/$ARGO_HEALTH_TIMER"
     systemctl daemon-reload 2>/dev/null || true
   else
-    say "   [dry-run] systemctl stop/disable + 删除 $ARGO_UNIT / $ARGO_HEALTH_SVC / $ARGO_HEALTH_TIMER"
+    say "   [dry-run] systemctl stop/disable + 删除 $ARGO_UNIT / argo-tunnel@.service / $ARGO_HEALTH_SVC / $ARGO_HEALTH_TIMER"
   fi
 
   step "清理残余进程（验收第 7 条）"
@@ -102,7 +112,12 @@ do_uninstall() {
     say "   [dry-run] pgrep -f 'cloudflared .*$ARGO_STATE' → TERM/KILL"
   else
     n=$(argo_kill_leftovers)
-    say "   TERM 了 $n 个 cloudflared 进程"
+    for _sc in "$ARGO_STATE_BASE"/tunnels/*/; do
+      [ -d "$_sc" ] || continue
+      _sc="${_sc%/}"; _sc="${_sc##*/}"
+      ARGO_TUNNEL_NAME="$_sc" argo_kill_leftovers >/dev/null 2>&1 || true
+    done
+    say "   TERM 了 $n 个 cloudflared 进程（含命名隧道）"
   fi
 
   step "删除代码"
@@ -279,12 +294,51 @@ WantedBy=timers.target
 UNIT
 )
 
+# 多隧道：模板单元。一个 instance = 一条命名隧道（一个 cloudflared 进程）。
+# 作用域只靠 ARGO_TUNNEL_NAME，路径由 lib/common.sh 的 argo_scope_apply 统一算，
+# 因此 ExecStart 仍是同一个静态 argo-run（切模式/换域名都不改写单元）。
+unit_tunnel_multi=$(cat <<UNIT
+[Unit]
+Description=Argo Tunnel %i (cloudflared) — managed by kctl.sh
+Documentation=file://$ARGO_PREFIX/docs/PCC-INTEGRATION.md
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# %i = 隧道名（argo-tunnel@home.service → home）
+Environment=ARGO_TUNNEL_NAME=%i
+Environment=ARGO_ETC_DIR=$ARGO_ETC
+Environment=ARGO_STATE_DIR=$ARGO_STATE
+# 每个 instance 自己的 token（0600），不进 argv / 不进单元内容
+EnvironmentFile=-$ARGO_ETC/tunnels/%i/token.env
+ExecStart=$ARGO_PREFIX/bin/argo-run
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=20
+# systemd >= 236 才会在 StandardOutput 路径里展开 %i
+StandardOutput=append:$ARGO_STATE/tunnels/%i/cloudflared.log
+StandardError=append:$ARGO_STATE/tunnels/%i/cloudflared.log
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=read-only
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+)
+
 if [ "$DRY_RUN" != "1" ]; then
   printf '%s\n' "$unit_tunnel"     >"/etc/systemd/system/$ARGO_UNIT"
   printf '%s\n' "$unit_health_svc" >"/etc/systemd/system/$ARGO_HEALTH_SVC"
   printf '%s\n' "$unit_health_timer" >"/etc/systemd/system/$ARGO_HEALTH_TIMER"
-  chmod 0644 "/etc/systemd/system/$ARGO_UNIT" "/etc/systemd/system/$ARGO_HEALTH_SVC" "/etc/systemd/system/$ARGO_HEALTH_TIMER"
-  say "   写入 /etc/systemd/system/{$ARGO_UNIT,$ARGO_HEALTH_SVC,$ARGO_HEALTH_TIMER}"
+  printf '%s\n' "$unit_tunnel_multi" >"/etc/systemd/system/argo-tunnel@.service"
+  chmod 0644 "/etc/systemd/system/$ARGO_UNIT" "/etc/systemd/system/argo-tunnel@.service" \
+             "/etc/systemd/system/$ARGO_HEALTH_SVC" "/etc/systemd/system/$ARGO_HEALTH_TIMER"
+  say "   写入 /etc/systemd/system/{$ARGO_UNIT,argo-tunnel@.service,$ARGO_HEALTH_SVC,$ARGO_HEALTH_TIMER}"
   if argo_systemd_ok; then
     systemctl daemon-reload || say "   warning: daemon-reload 失败"
     # health 定时器常开：隧道没在跑时它什么也不做（INTENT!=running 直接跳过）
@@ -294,7 +348,7 @@ if [ "$DRY_RUN" != "1" ]; then
     say "   未检测到运行中的 systemd：单元已写好，稍后 systemd 起来会生效"
   fi
 else
-  say "   [dry-run] 写 unit 到 /etc/systemd/system/，daemon-reload，enable $ARGO_HEALTH_TIMER"
+  say "   [dry-run] 写 unit（含多隧道模板 argo-tunnel@.service）到 /etc/systemd/system/，daemon-reload，enable $ARGO_HEALTH_TIMER"
 fi
 
 step "6/6 自检"

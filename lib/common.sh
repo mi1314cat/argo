@@ -22,8 +22,24 @@ ARGO_CODE_DIR="${ARGO_CODE_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
 # ---- 安装根 / 配置 / 状态 ----
 ARGO_PREFIX="${ARGO_PREFIX:-/opt/argo}"
-ARGO_ETC="${ARGO_ETC_DIR:-/etc/argo}"
-ARGO_STATE="${ARGO_STATE_DIR:-/var/lib/argo}"
+# BASE = 全局根（links、隧道注册表都挂在这里）
+ARGO_ETC_BASE="${ARGO_ETC_DIR:-/etc/argo}"
+ARGO_STATE_BASE="${ARGO_STATE_DIR:-/var/lib/argo}"
+
+# ---- 多隧道作用域（见 handoff/design-2026-12-09/ARGO-MULTI-TUNNEL.md） ----
+# 默认隧道（name=default）沿用旧的扁平路径，旧调用方/旧状态目录 100% 兼容；
+# 命名隧道各自独立：$ARGO_STATE_BASE/tunnels/<name>/、$ARGO_ETC_BASE/tunnels/<name>/，
+# 因此一个名字 = 一个 state 目录 = 一个 cloudflared 进程（模型②），
+# 而单条隧道内部仍用多条 ingress 承载多个 hostname（模型①，默认）。
+ARGO_TUNNEL_NAME="${ARGO_TUNNEL_NAME:-default}"
+ARGO_TUNNELS_DIR="$ARGO_STATE_BASE/tunnels"
+ARGO_TUNNELS_INDEX="$ARGO_STATE_BASE/subscription/tunnels.json"
+# 挂载关系（跨隧道）：links.list 是内部真源，links.json 是原子物化的对外视图
+ARGO_LINKS_LIST="$ARGO_STATE_BASE/links.list"
+ARGO_LINKS_FILE="$ARGO_STATE_BASE/links.json"
+
+ARGO_ETC="$ARGO_ETC_BASE"
+ARGO_STATE="$ARGO_STATE_BASE"
 
 ARGO_CONF="${ARGO_CONF_FILE:-$ARGO_ETC/argo.conf}"
 ARGO_TOKEN_ENV="${ARGO_TOKEN_ENV_FILE:-$ARGO_ETC/token.env}"
@@ -49,6 +65,11 @@ ARGO_SUB_PREV="$ARGO_SUB_DIR/argo-domain.json.prev"
 ARGO_ATTACH_FILE="$ARGO_STATE/attachments.list"
 # 附件表：node<TAB>project<TAB>server<TAB>sni<TAB>port<TAB>synced_domain（每行一个已挂载节点）
 
+# ---- ingress 路由（模型①：一条隧道多条 hostname → 本地端口） ----
+ARGO_ROUTES_FILE="$ARGO_STATE/routes.list"
+# 路由表：host<TAB>path<TAB>origin_port<TAB>origin_proto<TAB>origin_host<TAB>static_dir<TAB>static_port<TAB>updated_at
+ARGO_INGRESS_FILE="$ARGO_ETC/ingress.yml"   # 由 routes.list 生成，argo-run 用 --config 读它
+
 ARGO_JOURNAL_KEEP="${ARGO_JOURNAL_KEEP:-200}"
 
 # ---- 运行时默认值（可被 argo.conf 覆盖） ----
@@ -64,10 +85,58 @@ ARGO_DEF_ATTACH_PORT="443"
 ARGO_KERNEL_TIMEOUT="${ARGO_KERNEL_TIMEOUT:-20}"
 
 export ARGO_PROJECT ARGO_SCHEMA ARGO_VERSION ARGO_PREFIX ARGO_ETC ARGO_STATE \
+       ARGO_ETC_BASE ARGO_STATE_BASE ARGO_TUNNEL_NAME ARGO_TUNNELS_DIR ARGO_TUNNELS_INDEX \
+       ARGO_LINKS_LIST ARGO_LINKS_FILE ARGO_ROUTES_FILE ARGO_INGRESS_FILE \
        ARGO_CONF ARGO_TOKEN_ENV ARGO_UNIT ARGO_HEALTH_SVC ARGO_HEALTH_TIMER \
        ARGO_STATE_FILE ARGO_BACKOFF_FILE ARGO_JOURNAL ARGO_CF_LOG ARGO_SUP_LOG \
        ARGO_PID_FILE ARGO_LOCK_FILE ARGO_SUB_DIR ARGO_SUB_FILE ARGO_SUB_PREV \
        ARGO_ATTACH_FILE ARGO_JOURNAL_KEEP ARGO_KERNEL_TIMEOUT
+
+# ============================================================
+# 作用域：把"当前隧道"的所有路径一次性算好（kctl / run.sh / supervise.sh 共用）
+#   argo_scope_apply <name>   —— name=default 时等于旧路径
+# 注意：必须在读取 conf/state 之前调用；supervise.sh 与 run.sh 会从环境变量
+#       ARGO_TUNNEL_NAME 继承作用域，因此子进程不需要再传一堆路径。
+# ============================================================
+argo_scope_apply() {
+  local name="${1:-default}"
+  [ -n "$name" ] || name="default"
+  ARGO_TUNNEL_NAME="$name"
+  if [ "$name" = "default" ]; then
+    ARGO_STATE="$ARGO_STATE_BASE"
+    ARGO_ETC="$ARGO_ETC_BASE"
+    ARGO_UNIT="${ARGO_UNIT_NAME:-argo-tunnel.service}"
+    ARGO_HEALTH_SVC="${ARGO_HEALTH_SVC_NAME:-argo-health.service}"
+    ARGO_HEALTH_TIMER="${ARGO_HEALTH_TIMER_NAME:-argo-health.timer}"
+  else
+    ARGO_STATE="$ARGO_STATE_BASE/tunnels/$name"
+    ARGO_ETC="$ARGO_ETC_BASE/tunnels/$name"
+    ARGO_UNIT="argo-tunnel@${name}.service"
+    ARGO_HEALTH_SVC="argo-health@${name}.service"
+    ARGO_HEALTH_TIMER="argo-health@${name}.timer"
+  fi
+  ARGO_CONF="$ARGO_ETC/argo.conf"
+  ARGO_TOKEN_ENV="$ARGO_ETC/token.env"
+  ARGO_STATE_FILE="$ARGO_STATE/state.env"
+  ARGO_BACKOFF_FILE="$ARGO_STATE/backoff.env"
+  ARGO_JOURNAL="$ARGO_STATE/journal.jsonl"
+  ARGO_CF_LOG="$ARGO_STATE/cloudflared.log"
+  ARGO_SUP_LOG="$ARGO_STATE/supervisor.log"
+  ARGO_PID_FILE="$ARGO_STATE/supervisor.pid"
+  ARGO_LOCK_FILE="$ARGO_STATE/lock"
+  ARGO_SUB_DIR="$ARGO_STATE/subscription"
+  ARGO_SUB_FILE="$ARGO_SUB_DIR/argo-domain.json"
+  ARGO_SUB_PREV="$ARGO_SUB_DIR/argo-domain.json.prev"
+  ARGO_ATTACH_FILE="$ARGO_STATE/attachments.list"
+  ARGO_ROUTES_FILE="$ARGO_STATE/routes.list"
+  ARGO_INGRESS_FILE="$ARGO_ETC/ingress.yml"
+  export ARGO_TUNNEL_NAME ARGO_STATE ARGO_ETC ARGO_UNIT ARGO_HEALTH_SVC ARGO_HEALTH_TIMER \
+         ARGO_CONF ARGO_TOKEN_ENV ARGO_STATE_FILE ARGO_BACKOFF_FILE ARGO_JOURNAL ARGO_CF_LOG \
+         ARGO_SUP_LOG ARGO_PID_FILE ARGO_LOCK_FILE ARGO_SUB_DIR ARGO_SUB_FILE ARGO_SUB_PREV \
+         ARGO_ATTACH_FILE ARGO_ROUTES_FILE ARGO_INGRESS_FILE
+}
+
+argo_scope_apply "${ARGO_TUNNEL_NAME}"
 
 # ============================================================
 # 目录
@@ -116,14 +185,40 @@ argo_kv_get() {
   printf '%s' "${val:-$def}"
 }
 
+# 哪些写入真的需要串行化？
+#   * 只有 state 目录里的文件有第二个写者（lib/supervise.sh 守护进程）；
+#   * 守护进程没在跑时不会有并发，直接跳过 flock（flock 在受限环境里很贵，
+#     而 start/sync 每次要写几十个键）。
+#   ARGO_KV_LOCK=always|off 可强制开关（测试/排障用）。
+argo_kv_needs_lock() {
+  local file="${1:-}" pid
+  case "${ARGO_KV_LOCK:-auto}" in
+    off) return 1 ;;
+    always) return 0 ;;
+  esac
+  case "$file" in "$ARGO_STATE"/*) ;; *) return 1 ;; esac
+  [ -f "$ARGO_PID_FILE" ] || return 1
+  pid=$(tr -dc '0-9' <"$ARGO_PID_FILE" 2>/dev/null)
+  argo_is_uint "$pid" && [ "$pid" -gt 0 ] && kill -0 "$pid" 2>/dev/null
+}
+
 # argo_kv_set <file> <key> <value> [mode]  —— 原子写，保留其它键
+# 并发：守护进程（supervise.sh）与 kctl 会同时写同一个 state.env。
+# 读-改-写不加锁会**丢更新**（实测 DOMAIN_CURRENT/CF_PID 被覆盖掉，域名看起来是空的）。
+# 这里用文件锁串行化（flock 走 fd，不 fork 子进程）。
 argo_kv_set() {
   local file="$1" key="$2" val="$3" mode="${4:-0600}"
-  local tmp dir line
+  local tmp dir line _lfd=0
   dir=${file%/*}
   [ -d "$dir" ] || mkdir -p "$dir" || return 1
+  # 注意：不要写成 `exec {fd}>… 2>/dev/null` —— exec 的纯重定向会**永久**
+  # 改掉本进程的 stderr（实测把后续所有诊断都吞掉了）。这里用组重定向包一层。
+  if argo_kv_needs_lock "$file"; then
+    { exec {_lfd}>"$file.lock"; } 2>/dev/null || _lfd=0
+    if [ "$_lfd" -gt 0 ]; then flock "$_lfd" 2>/dev/null || true; fi
+  fi
   tmp="$file.tmp.$$"
-  : >"$tmp" || return 1
+  : >"$tmp" || { [ "$_lfd" -gt 0 ] && eval "exec $_lfd>&-" 2>/dev/null; return 1; }
   if [ -f "$file" ]; then
     # 纯 bash 过滤旧键（保序、去重、不 fork）
     while IFS= read -r line || [ -n "$line" ]; do
@@ -138,8 +233,9 @@ argo_kv_set() {
   val=${val//$'\r'/}
   printf '%s=%s\n' "$key" "$val" >>"$tmp"
   chmod "$mode" "$tmp" 2>/dev/null || true
-  mv -f "$tmp" "$file" || { rm -f "$tmp"; return 1; }
+  mv -f "$tmp" "$file" || { rm -f "$tmp"; [ "$_lfd" -gt 0 ] && eval "exec $_lfd>&-" 2>/dev/null; return 1; }
   chmod "$mode" "$file" 2>/dev/null || true
+  [ "$_lfd" -gt 0 ] && eval "exec $_lfd>&-" 2>/dev/null
   return 0
 }
 

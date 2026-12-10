@@ -8,6 +8,10 @@
 #   kctl.sh tunnel start|stop|restart|domain|sync [--json]
 #   kctl.sh journal [--limit N] --json
 #   （扩展，不改变上面的语义）tunnel rollback / health
+#   （多隧道/挂载关系，见 handoff/design-2026-12-09/ARGO-MULTI-TUNNEL.md）
+#   kctl.sh tunnels list --json
+#   kctl.sh route add|list|remove --name <t> …
+#   kctl.sh links list --json
 #
 # 信封：{"ok":true,"code":"OK","message":"…","data":{…},"meta":{"schema":1,"project":"argo"}}
 # 退出码：0 成功 / 1 内部错 / 2 参数错 / 3 不支持 / 6 超时
@@ -29,6 +33,10 @@ SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SELF_DIR/lib/tunnel.sh"
 # shellcheck source=lib/kernel.sh
 . "$SELF_DIR/lib/kernel.sh"
+# shellcheck source=lib/tunnels.sh
+. "$SELF_DIR/lib/tunnels.sh"
+# shellcheck source=lib/links.sh
+. "$SELF_DIR/lib/links.sh"
 
 ARGO_OUT_DATA="{}"
 JSON_MODE=0
@@ -46,7 +54,23 @@ ARGO_ORIGIN_HOST=""
 ATTACH_NODE=""
 ATTACH_PROJECT=""
 ATTACH_PORT=""
+ATTACH_KIND=""
+ATTACH_HOST=""
+ATTACH_PATH=""
+ATTACH_SERVICE=""
+ATTACH_SERVICE_NAME=""
 JOURNAL_LIMIT=""
+# 隧道名（一个进程 = 一条隧道；不传就是 default，行为与旧版一致）
+ARGO_NAME=""
+# route 命令参数
+ROUTE_HOST=""
+ROUTE_PATH=""
+ROUTE_PORT=""
+ROUTE_PROTO=""
+ROUTE_OHOST=""
+ROUTE_STATIC_DIR=""
+ROUTE_STATIC_PORT=""
+HEALTH_ALL=0
 
 usage() {
   cat <<'EOF'
@@ -54,22 +78,34 @@ kctl.sh —— Argo 隧道机器接口（schema 1）
 
   kctl.sh version --json
   kctl.sh capabilities --json
-  kctl.sh status --json
-  kctl.sh tunnel start  [--tunnel quick|named] [--token T | --creds PATH]
+  kctl.sh status [--name <t>] --json    # 含 tunnels[] 与 links[]（谁挂在哪条隧道上）
+  kctl.sh tunnel start  [--name <t>] [--tunnel quick|named] [--token T | --creds PATH]
                         [--domain D] [--port N] [--proto http2|quic]
                         [--origin-port N] [--origin-proto http|https]
                         [--origin-host 127.0.0.1]
                         [--probe-path /] [--timeout S] --json
+        # 不传 --name 就是 default（单隧道旧行为完全不变）；命名隧道必须 named
   kctl.sh tunnel attach --node NODE --project xray|mihomo|sing-box|hysteria2
-                        [--port 443] --json
+                        [--name <t>] [--port 443] [--host H] [--path /x] --json
         # 让内核自己把节点 server/sni 改到当前 Argo 域名；Argo 不直接改内核配置
-  kctl.sh tunnel stop    --json
-  kctl.sh tunnel restart --json
-  kctl.sh tunnel domain  --json
-  kctl.sh tunnel sync    --json
-  kctl.sh tunnel rollback --json      # 回滚到上一份可用域名/订阅快照
-  kctl.sh journal [--limit N] --json
-  kctl.sh health --json               # 供 argo-health.timer 调用
+  kctl.sh tunnel attach --kind local-service --service http://127.0.0.1:8080
+                        --host svc.example.com [--path /] [--name <t>]
+                        [--service-name NAME] --json
+        # 把任意内网服务挂到隧道上（同时补一条 ingress 路由）
+  kctl.sh tunnel stop|restart|domain  [--name <t>] --json
+  kctl.sh tunnel sync    [--name <t>] --json    # 逐条给 links[].status/reason
+  kctl.sh tunnel rollback [--name <t>] --json
+  kctl.sh journal [--limit N] [--name <t>] --json
+  kctl.sh health [--name <t> | --all] --json    # 供 argo-health.timer 调用
+
+  # 多隧道 / 挂载关系 / ingress 路由
+  kctl.sh tunnels list --json
+  kctl.sh route add    --name <t> --host a.example.com --origin-port 30001 [--path /x]
+                       [--origin-proto http|https] [--origin-host 127.0.0.1]
+                       [--static-dir DIR [--static-port N]] --json
+  kctl.sh route list   --name <t> --json
+  kctl.sh route remove --name <t> --host a.example.com --json
+  kctl.sh links list   --json
 
 退出码：0 成功 | 1 内部错 | 2 参数错 | 3 不支持 | 6 超时
 EOF
@@ -122,6 +158,7 @@ parse_start_flags() {
     case "$1" in
       --tunnel) ARGO_MODE="${2:-}"; shift 2 ;;
       --mode)   ARGO_MODE="${2:-}"; shift 2 ;;
+      --name)   ARGO_NAME="${2:-}"; shift 2 ;;
       --port)   ARGO_PORT="${2:-}"; shift 2 ;;
       --token)  ARGO_TOKEN="${2:-}"; shift 2 ;;
       --creds)  ARGO_CREDS="${2:-}"; shift 2 ;;
@@ -139,6 +176,32 @@ parse_start_flags() {
   return 0
 }
 
+# 只吃 --name 的子命令（stop/restart/domain/sync/rollback/journal/health）
+parse_name_only() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --name) ARGO_NAME="${2:-}"; shift 2 ;;
+      --json) JSON_MODE=1; shift ;;
+      *) die_arg "未知参数: $1" "{\"arg\":$(jstr "$1")}" ;;
+    esac
+  done
+  return 0
+}
+
+# 校验并切换到某条隧道的作用域（不传 = default）
+scope_for_name() {
+  local n="${1:-default}"
+  tunnel_name_valid "$n" || die_arg "--name 不合法（字母数字._-，≤32 字符）" \
+    "{\"name\":$(jstr "$n")}"
+  argo_scope_apply "$n"
+}
+
+require_tunnel_known() {
+  tunnel_known "$1" && return 0
+  die_arg "隧道不存在：$1（先 kctl.sh tunnel start --name $1 …）" \
+    "{\"name\":$(jstr "$1")}"
+}
+
 # 环境变量兜底（PCC 侧可用环境传 token，避免进 argv / 进程列表）
 [ -z "$ARGO_TOKEN" ] && ARGO_TOKEN="${ARGO_TUNNEL_TOKEN:-}"
 [ -z "$ARGO_MODE" ] && ARGO_MODE="${ARGO_TUNNEL_MODE:-}"
@@ -153,7 +216,7 @@ cmd_version() {
   ver=""; [ -n "$bin" ] && ver=$(argo_cf_version 2>/dev/null || printf '')
   sup=$(argo_supervisor)
   ARGO_OUT_DATA=$(cat <<JSON
-{"name":"argo","version":$(jstr "$ARGO_VERSION"),"schema":$ARGO_SCHEMA,"project":"argo","interface":"kctl.sh","code_dir":$(jstr "$ARGO_CODE_DIR"),"prefix":$(jstr "$ARGO_PREFIX"),"state_dir":$(jstr "$ARGO_STATE"),"etc_dir":$(jstr "$ARGO_ETC"),"supervisor":$(jstr "$sup"),"unit":$(jstr "$ARGO_UNIT"),"cloudflared":{"installed":$(jbool "$( [ -n "$bin" ] && echo 1 || echo 0 )"),"path":$(jstr_or_null "$bin"),"version":$(jstr_or_null "$ver")}}
+{"name":"argo","version":$(jstr "$ARGO_VERSION"),"schema":$ARGO_SCHEMA,"project":"argo","interface":"kctl.sh","code_dir":$(jstr "$ARGO_CODE_DIR"),"prefix":$(jstr "$ARGO_PREFIX"),"state_dir":$(jstr "$ARGO_STATE_BASE"),"etc_dir":$(jstr "$ARGO_ETC_BASE"),"supervisor":$(jstr "$sup"),"unit":$(jstr "$ARGO_UNIT"),"default_tunnel":"default","cloudflared":{"installed":$(jbool "$( [ -n "$bin" ] && echo 1 || echo 0 )"),"path":$(jstr_or_null "$bin"),"version":$(jstr_or_null "$ver")}}
 JSON
 )
   respond "OK" "argo version"
@@ -191,19 +254,34 @@ cmd_capabilities() {
   fi
 
   ARGO_OUT_DATA=$(cat <<JSON
-{"schema":$ARGO_SCHEMA,"project":"argo","version":$(jstr "$ARGO_VERSION"),"supervisor":$(jstr "$sup"),"cloudflared":{"installed":$(jbool "$( [ -n "$bin" ] && echo 1 || echo 0 )"),"path":$(jstr_or_null "$bin"),"version":$(jstr_or_null "$cfver")},"unit_installed":$(jbool "$unit_ok"),"commands":{"tunnel.start":{"supported":$(jbool "$start_ok"),"since":1,"modes":["quick","named"]$( [ -n "$reason" ] && printf ',"reason":%s' "$(jstr "$reason")" ),"named_ready":$(jbool "$named_ok"),"requires":["cloudflared","supervisor"],"origin":{"port":true,"proto":["http","https"],"host":true}},"tunnel.stop":{"supported":$(jbool "$start_ok"),"since":1,"idempotent":true},"tunnel.restart":{"supported":$(jbool "$start_ok"),"since":1},"tunnel.domain":{"supported":$(jbool "$domain_sync_ok"),"since":1,"modes":["quick","named"]},"tunnel.sync":{"supported":$(jbool "$domain_sync_ok"),"since":1,"target":"pcc-subscription","idempotent":true,"chains":["subscription","attachments"]},"tunnel.rollback":{"supported":$(jbool "$domain_sync_ok"),"since":1},"tunnel.journal":{"supported":true,"since":1,"keep":$(jnum "$keep")},"tunnel.origin":{"supported":true,"since":1,"proto":["http","https"],"host_default":"127.0.0.1","modes":["quick","named"]},"tunnel.attach":{"supported":$(jbool "$attach_ok")$( [ -n "$attach_reason" ] && printf ',"reason":%s' "$(jstr "$attach_reason")" ),"since":1,"requires":["kernel:kctl","capability:server.node.set-endpoint"],"projects":["xray","mihomo","sing-box"],"excluded":["hysteria2"],"kernel_kctl":$(jstr_or_null "$kernel_kctl")},"status":{"supported":true,"since":1},"health":{"supported":true,"since":1,"interval_s":60}},"limits":{"quick_domain_changes":true,"probe_timeout_s":$(jnum "${ARGO_PROBE_TIMEOUT:-8}")},"notes":["临时隧道域名每次重建都可能变化，必须靠 sync 回写","命名隧道域名稳定，但需在 Cloudflare 侧配置 ingress","Argo 只承载内核的本地 HTTP/WS 入站；Reality/UDP（hysteria2、tuic）不能走 CDN"]}
+{"schema":$ARGO_SCHEMA,"project":"argo","version":$(jstr "$ARGO_VERSION"),"supervisor":$(jstr "$sup"),"cloudflared":{"installed":$(jbool "$( [ -n "$bin" ] && echo 1 || echo 0 )"),"path":$(jstr_or_null "$bin"),"version":$(jstr_or_null "$cfver")},"unit_installed":$(jbool "$unit_ok"),"commands":{"tunnel.start":{"supported":$(jbool "$start_ok"),"since":1,"modes":["quick","named"]$( [ -n "$reason" ] && printf ',"reason":%s' "$(jstr "$reason")" ),"named_ready":$(jbool "$named_ok"),"requires":["cloudflared","supervisor"],"origin":{"port":true,"proto":["http","https"],"host":true},"name":true,"default_name":"default","named_only_for_multi":true},"tunnel.stop":{"supported":$(jbool "$start_ok"),"since":1,"idempotent":true,"name":true},"tunnel.restart":{"supported":$(jbool "$start_ok"),"since":1,"name":true},"tunnel.domain":{"supported":$(jbool "$domain_sync_ok"),"since":1,"modes":["quick","named"],"name":true},"tunnel.sync":{"supported":$(jbool "$domain_sync_ok"),"since":1,"target":"pcc-subscription","idempotent":true,"chains":["subscription","attachments","links"],"per_link_results":true,"name":true},"tunnel.rollback":{"supported":$(jbool "$domain_sync_ok"),"since":1,"name":true},"tunnel.journal":{"supported":true,"since":1,"keep":$(jnum "$keep"),"name":true},"tunnel.origin":{"supported":true,"since":1,"proto":["http","https"],"host_default":"127.0.0.1","modes":["quick","named"]},"tunnel.attach":{"supported":$(jbool "$attach_ok")$( [ -n "$attach_reason" ] && printf ',"reason":%s' "$(jstr "$attach_reason")" ),"since":1,"requires":["kernel:kctl","capability:server.node.set-endpoint"],"projects":["xray","mihomo","sing-box"],"excluded":["hysteria2"],"kinds":["kernel-node","local-service"],"kernel_kctl":$(jstr_or_null "$kernel_kctl")},"tunnel.tunnels":{"supported":true,"since":2,"json":true,"fields":["name","mode","domain","state","origin","uptime_s","reconnects","stale","hosts"]},"tunnel.route":{"supported":true,"since":2,"models":["one-tunnel-many-hostnames","multi-process"],"default_model":"one-tunnel-many-hostnames","hostname_unique_per_tunnel":true,"paths":true,"name":true},"tunnel.route.static":{"supported":true,"since":2,"default":false,"modes":["http_status:404","http://127.0.0.1:<port>"],"requires":["--static-dir"]},"tunnel.links":{"supported":true,"since":2,"kinds":["kernel-node","local-service"],"path":$(jstr "$ARGO_LINKS_FILE"),"file":$(jstr "$ARGO_LINKS_FILE"),"name":true},"status":{"supported":true,"since":1,"name":true,"fields":["tunnels","links"]},"health":{"supported":true,"since":1,"interval_s":60,"all":true,"name":true}},"limits":{"quick_domain_changes":true,"probe_timeout_s":$(jnum "${ARGO_PROBE_TIMEOUT:-8}"),"multi_tunnel":true,"tunnel_name_max":32,"links_per_tunnel":64},"notes":["临时隧道域名每次重建都可能变化，必须靠 sync 回写","命名隧道域名稳定；命名隧道必须 --tunnel named","一条隧道可有多条 ingress（hostname→本地端口）；纯 token 的隧道 ingress 在 Cloudflare 侧（remote）","Argo 只承载内核的本地 HTTP/WS 入站；Reality/UDP（hysteria2、tuic）不能走 CDN","静态伪装页默认关闭：route add --static-dir 才启用"]}
 JSON
 )
   respond "OK" "argo capabilities"
 }
 
 cmd_status() {
+  local name=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --name) name="${2:-}"; shift 2 ;;
+      --json) JSON_MODE=1; shift ;;
+      *) die_arg "未知参数: $1" "{\"arg\":$(jstr "$1")}" ;;
+    esac
+  done
+  # 不传 --name = default（旧行为不变）；命名隧道可单独看状态
+  scope_for_name "${name:-default}"
+  if [ "$name" != "" ] && [ "$ARGO_TUNNEL_NAME" != "default" ]; then
+    require_tunnel_known "$ARGO_TUNNEL_NAME"
+  fi
   tunnel_status
+  ARGO_OUT_DATA=$(argo_json_append "$ARGO_OUT_DATA" "\"tunnel\":$(jstr "$ARGO_TUNNEL_NAME")")
   respond "OK" "argo status"
 }
 
 cmd_journal() {
   local limit="${JOURNAL_LIMIT:-20}" body="" n total
+  scope_for_name "${ARGO_NAME:-default}"
   argo_is_uint "$limit" || die_arg "--limit 必须是正整数" "{\"value\":$(jstr "$limit")}"
   [ "$limit" -gt 200 ] && limit=200
   total=$(journal_count)
@@ -214,8 +292,143 @@ cmd_journal() {
   fi
   n=$(journal_tail "$limit" | wc -l 2>/dev/null | tr -d ' ')
   argo_is_uint "$n" || n=0
-  ARGO_OUT_DATA="{\"keep\":$(jnum "$ARGO_JOURNAL_KEEP"),\"total\":$(jnum "$total"),\"count\":$(jnum "$n"),\"events\":[${body}]}"
+  ARGO_OUT_DATA="{\"tunnel\":$(jstr "$ARGO_TUNNEL_NAME"),\"keep\":$(jnum "$ARGO_JOURNAL_KEEP"),\"total\":$(jnum "$total"),\"count\":$(jnum "$n"),\"events\":[${body}]}"
   respond "OK" "argo journal"
+}
+
+# ------------------------------------------------------------
+# tunnels list
+# ------------------------------------------------------------
+cmd_tunnels() {
+  local sub="${1:-}"; shift || true
+  case "$sub" in
+    list)
+      [ $# -eq 0 ] || die_arg "tunnels list 不接受参数" "{\"arg\":$(jstr "${1:-}")}"
+      local arr c
+      arr=$(tunnels_json_array); c=$(tunnel_count_all)
+      ARGO_OUT_DATA=$(printf '{"count":%s,"default_name":"default","model":"one-tunnel-many-hostnames","tunnels":%s}' \
+        "$(jnum "$c")" "$arr")
+      respond "OK" "tunnels"
+      ;;
+    ""|-h|--help|help) usage; return 0 ;;
+    *) die_arg "未知 tunnels 子命令: $sub" "{\"subcommand\":$(jstr "$sub")}" ;;
+  esac
+}
+
+# ------------------------------------------------------------
+# route add|list|remove（ingress：hostname → 本地端口）
+# ------------------------------------------------------------
+parse_route_flags() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --name)   ARGO_NAME="${2:-}"; shift 2 ;;
+      --host)   ROUTE_HOST="${2:-}"; shift 2 ;;
+      --path)   ROUTE_PATH="${2:-}"; shift 2 ;;
+      --origin-port)  ROUTE_PORT="${2:-}"; shift 2 ;;
+      --origin-proto) ROUTE_PROTO="${2:-}"; shift 2 ;;
+      --origin-host)  ROUTE_OHOST="${2:-}"; shift 2 ;;
+      --static-dir)   ROUTE_STATIC_DIR="${2:-}"; shift 2 ;;
+      --static-port)  ROUTE_STATIC_PORT="${2:-}"; shift 2 ;;
+      --json) JSON_MODE=1; shift ;;
+      *) die_arg "未知参数: $1" "{\"arg\":$(jstr "$1")}" ;;
+    esac
+  done
+  return 0
+}
+
+cmd_route() {
+  local sub="${1:-}"; shift || true
+  case "$sub" in
+    add)
+      parse_route_flags "$@"
+      scope_for_name "${ARGO_NAME:-default}"
+      require_tunnel_known "$ARGO_TUNNEL_NAME"
+      [ -n "$ROUTE_HOST" ] || die_arg "route add 需要 --host <hostname>" '{"field":"host"}'
+      [ -n "$ROUTE_PATH" ] || ROUTE_PATH="/"
+      [ -n "$ROUTE_PROTO" ] || ROUTE_PROTO="$ARGO_DEF_ORIGIN_PROTO"
+      [ -n "$ROUTE_OHOST" ] || ROUTE_OHOST="$ARGO_DEF_ORIGIN_HOST"
+      argo_dirs || die_unsup "无法创建状态目录（权限不足）" "{\"state\":$(jstr "$ARGO_STATE")}"
+      argo_lock 20 || die_unsup "另一个操作正在进行（锁占用）" '{"lock":true}'
+      local rc=0
+      ROUTE_ERR=""
+      route_add_core "$ROUTE_HOST" "$ROUTE_PATH" "$ROUTE_PORT" "$ROUTE_PROTO" "$ROUTE_OHOST" \
+        "$ROUTE_STATIC_DIR" "$ROUTE_STATIC_PORT" "$ARGO_TUNNEL_NAME"; rc=$?
+      if [ "$rc" = "0" ]; then
+        journal_add "route_add" "OK" "ingress route added" "" "$ROUTE_HOST" \
+          "\"tunnel\":$(jstr "$ARGO_TUNNEL_NAME"),\"host\":$(jstr "$ROUTE_HOST"),\"path\":$(jstr "$ROUTE_PATH"),\"origin_port\":$(jnum "$ROUTE_PORT"),\"static_dir\":$(jstr_or_null "$ROUTE_STATIC_DIR")"
+      fi
+      argo_unlock
+      case "$rc" in
+        0)
+          ARGO_OUT_DATA=$(printf '{"added":true,"tunnel":%s,"host":%s,"path":%s,"origin_port":%s,"static_dir":%s,"config":%s,"ingress_managed":%s}' \
+            "$(jstr "$ARGO_TUNNEL_NAME")" "$(jstr "$ROUTE_HOST")" "$(jstr "$ROUTE_PATH")" \
+            "$(jnum "$ROUTE_PORT")" "$(jstr_or_null "$ROUTE_STATIC_DIR")" \
+            "$(jstr "$ARGO_INGRESS_FILE")" "$(jstr "$(ingress_managed)")")
+          respond "OK" "route added" 0 ;;
+        2) die_arg "$(route_error_hint "$ROUTE_ERR")" "{\"reason\":$(jstr "$ROUTE_ERR"),\"host\":$(jstr_or_null "$ROUTE_HOST")}" ;;
+        3) die_unsup "$(route_error_hint "$ROUTE_ERR")" "{\"reason\":$(jstr "$ROUTE_ERR"),\"host\":$(jstr_or_null "$ROUTE_HOST")}" ;;
+        *) respond "INTERNAL" "写路由失败" 1 ;;
+      esac
+      ;;
+    list)
+      parse_route_flags "$@"
+      scope_for_name "${ARGO_NAME:-default}"
+      require_tunnel_known "$ARGO_TUNNEL_NAME"
+      local arr c tmode
+      arr=$(routes_json_array); c=$(route_count)
+      tmode=$(conf_get MODE "")
+      ARGO_OUT_DATA=$(printf '{"tunnel":%s,"mode":%s,"count":%s,"routes":%s,"config":%s,"ingress_managed":%s}' \
+        "$(jstr "$ARGO_TUNNEL_NAME")" "$(jstr_or_null "$tmode")" "$(jnum "$c")" "$arr" \
+        "$(jstr "$ARGO_INGRESS_FILE")" "$(jstr "$(ingress_managed)")")
+      respond "OK" "routes"
+      ;;
+    remove)
+      parse_route_flags "$@"
+      scope_for_name "${ARGO_NAME:-default}"
+      require_tunnel_known "$ARGO_TUNNEL_NAME"
+      [ -n "$ROUTE_HOST" ] || die_arg "route remove 需要 --host <hostname>" '{"field":"host"}'
+      argo_dirs || true
+      argo_lock 20 || die_unsup "另一个操作正在进行（锁占用）" '{"lock":true}'
+      local rc=0
+      route_del_by_host "$ROUTE_HOST" || rc=$?
+      argo_render_ingress "$ARGO_TUNNEL_NAME" >/dev/null 2>&1 || true
+      if [ "$rc" = "0" ]; then
+        journal_add "route_remove" "OK" "ingress route removed" "" "$ROUTE_HOST" \
+          "\"tunnel\":$(jstr "$ARGO_TUNNEL_NAME"),\"host\":$(jstr "$ROUTE_HOST")"
+      fi
+      argo_unlock
+      if [ "$rc" != "0" ]; then
+        ARGO_OUT_DATA=$(printf '{"removed":false,"reason":"ROUTE_NOT_FOUND","tunnel":%s,"host":%s}' \
+          "$(jstr "$ARGO_TUNNEL_NAME")" "$(jstr "$ROUTE_HOST")")
+        respond "ROUTE_NOT_FOUND" "没有这条路由" 1
+      else
+        ARGO_OUT_DATA=$(printf '{"removed":true,"tunnel":%s,"host":%s,"config":%s}' \
+          "$(jstr "$ARGO_TUNNEL_NAME")" "$(jstr "$ROUTE_HOST")" "$(jstr "$ARGO_INGRESS_FILE")")
+        respond "OK" "route removed" 0
+      fi
+      ;;
+    ""|-h|--help|help) usage; return 0 ;;
+    *) die_arg "未知 route 子命令: $sub" "{\"subcommand\":$(jstr "$sub")}" ;;
+  esac
+}
+
+# ------------------------------------------------------------
+# links list（挂载关系：节点/服务 ↔ 隧道 ↔ 域名）
+# ------------------------------------------------------------
+cmd_links() {
+  local sub="${1:-}"; shift || true
+  case "$sub" in
+    list)
+      parse_name_only "$@"
+      local arr c
+      arr=$(links_json_array); c=$(links_count)
+      ARGO_OUT_DATA=$(printf '{"count":%s,"links":%s,"path":%s}' \
+        "$(jnum "$c")" "$arr" "$(jstr "$ARGO_LINKS_FILE")")
+      respond "OK" "links"
+      ;;
+    ""|-h|--help|help) usage; return 0 ;;
+    *) die_arg "未知 links 子命令: $sub" "{\"subcommand\":$(jstr "$sub")}" ;;
+  esac
 }
 
 cmd_tunnel() {
@@ -223,7 +436,13 @@ cmd_tunnel() {
   case "$sub" in
     start)
       parse_start_flags "$@" || return 2
+      scope_for_name "${ARGO_NAME:-default}"
       [ -n "$ARGO_MODE" ] || ARGO_MODE="quick"
+      # 非默认隧道必须是 named：quick 只有一个随机域名，没有可挂的 hostname
+      if [ "$ARGO_TUNNEL_NAME" != "default" ] && [ "$ARGO_MODE" != "named" ]; then
+        die_arg "非默认隧道必须用 --tunnel named（quick 域名随机，无法挂 hostname）" \
+          "{\"name\":$(jstr "$ARGO_TUNNEL_NAME"),\"mode\":$(jstr "$ARGO_MODE")}"
+      fi
       # --origin-port 与 --port 是同一个"内核本地入站端口"；冲突就直接拒绝
       if [ -n "$ARGO_ORIGIN_PORT" ]; then
         argo_valid_port "$ARGO_ORIGIN_PORT" || \
@@ -264,7 +483,9 @@ cmd_tunnel() {
       esac
       ;;
     stop)
-      [ $# -eq 0 ] || die_arg "tunnel stop 不接受参数" "{\"arg\":$(jstr "${1:-}")}"
+      parse_name_only "$@"
+      scope_for_name "${ARGO_NAME:-default}"
+      if [ "$ARGO_TUNNEL_NAME" != "default" ]; then require_tunnel_known "$ARGO_TUNNEL_NAME"; fi
       argo_dirs || true
       argo_lock 20 || die_unsup "另一个操作正在进行（锁占用）" '{"lock":true}'
       tunnel_stop; local rc=$?
@@ -272,7 +493,9 @@ cmd_tunnel() {
       respond "OK" "tunnel stopped" "$rc"
       ;;
     restart)
-      [ $# -eq 0 ] || die_arg "tunnel restart 不接受参数" "{\"arg\":$(jstr "${1:-}")}"
+      parse_name_only "$@"
+      scope_for_name "${ARGO_NAME:-default}"
+      if [ "$ARGO_TUNNEL_NAME" != "default" ]; then require_tunnel_known "$ARGO_TUNNEL_NAME"; fi
       argo_dirs || true
       argo_lock 30 || die_unsup "另一个操作正在进行（锁占用）" '{"lock":true}'
       tunnel_restart; local rc=$?
@@ -286,12 +509,17 @@ cmd_tunnel() {
       esac
       ;;
     domain)
-      [ $# -eq 0 ] || die_arg "tunnel domain 不接受参数" "{\"arg\":$(jstr "${1:-}")}"
+      parse_name_only "$@"
+      scope_for_name "${ARGO_NAME:-default}"
+      if [ "$ARGO_TUNNEL_NAME" != "default" ]; then require_tunnel_known "$ARGO_TUNNEL_NAME"; fi
       tunnel_domain
+      ARGO_OUT_DATA=$(argo_json_append "$ARGO_OUT_DATA" "\"tunnel\":$(jstr "$ARGO_TUNNEL_NAME")")
       respond "OK" "tunnel domain"
       ;;
     sync)
-      [ $# -eq 0 ] || die_arg "tunnel sync 不接受参数" "{\"arg\":$(jstr "${1:-}")}"
+      parse_name_only "$@"
+      scope_for_name "${ARGO_NAME:-default}"
+      if [ "$ARGO_TUNNEL_NAME" != "default" ]; then require_tunnel_known "$ARGO_TUNNEL_NAME"; fi
       argo_dirs || true
       argo_lock 20 || die_unsup "另一个操作正在进行（锁占用）" '{"lock":true}'
       tunnel_sync; local rc=$?
@@ -303,7 +531,9 @@ cmd_tunnel() {
       fi
       ;;
     rollback)
-      [ $# -eq 0 ] || die_arg "tunnel rollback 不接受参数" "{\"arg\":$(jstr "${1:-}")}"
+      parse_name_only "$@"
+      scope_for_name "${ARGO_NAME:-default}"
+      if [ "$ARGO_TUNNEL_NAME" != "default" ]; then require_tunnel_known "$ARGO_TUNNEL_NAME"; fi
       argo_dirs || true
       argo_lock 20 || die_unsup "另一个操作正在进行（锁占用）" '{"lock":true}'
       tunnel_rollback; local rc=$?
@@ -311,46 +541,128 @@ cmd_tunnel() {
       if [ "$rc" = "0" ]; then respond "OK" "rolled back" 0; else respond "NO_SNAPSHOT" "没有可回滚的快照" 1; fi
       ;;
     attach)
-      while [ $# -gt 0 ]; do
-        case "$1" in
-          --node)    ATTACH_NODE="${2:-}"; shift 2 ;;
-          --project) ATTACH_PROJECT="${2:-}"; shift 2 ;;
-          --port)    ATTACH_PORT="${2:-}"; shift 2 ;;
-          *) die_arg "未知参数: $1" "$(printf '{"arg":%s}' "$(jstr "$1")")" ;;
-        esac
-      done
-      [ -n "$ATTACH_NODE" ] || die_arg "tunnel attach 需要 --node <node_key>" '{"field":"node"}'
-      [ -n "$ATTACH_PROJECT" ] || die_arg "tunnel attach 需要 --project <kernel>" '{"field":"project"}'
-      kernel_project_normalize "$ATTACH_PROJECT" >/dev/null 2>&1 || \
-        die_arg "未知内核：${ATTACH_PROJECT}（xray|mihomo|sing-box|hysteria2）" \
-          "$(printf '{"project":%s}' "$(jstr "$ATTACH_PROJECT")")"
-      kernel_node_valid "$ATTACH_NODE" || \
-        die_arg "节点名不合法（只允许字母数字._:@+- ，不含空白）" \
-          "$(printf '{"node":%s}' "$(jstr "$ATTACH_NODE")")"
-      [ -n "$ATTACH_PORT" ] || ATTACH_PORT="$ARGO_DEF_ATTACH_PORT"
-      argo_valid_port "$ATTACH_PORT" || \
-        die_arg "--port 必须是 1-65535 的整数" "$(printf '{"value":%s}' "$(jstr "$ATTACH_PORT")")"
-      local attach_proj
-      attach_proj=$(kernel_project_normalize "$ATTACH_PROJECT")
-      if ! kernel_project_supports_cdn "$attach_proj"; then
-        die_unsup "${attach_proj} 是 UDP/QUIC 协议，Cloudflare CDN 不转发 UDP，不能挂到 Argo" \
-          "$(printf '{"project":%s,"supported":false,"hint":"hysteria2/tuic 只能直连服务器 IP:端口"}' "$(jstr "$attach_proj")")"
+      parse_attach_flags "$@"
+      scope_for_name "${ARGO_NAME:-default}"
+      # kind：显式给了 --kind 用它；只给 --service 视为 local-service；默认内核节点
+      if [ -z "$ATTACH_KIND" ]; then
+        if [ -n "$ATTACH_SERVICE" ]; then ATTACH_KIND="local-service"; else ATTACH_KIND="kernel-node"; fi
       fi
-      argo_dirs || die_unsup "无法创建状态目录（权限不足）" "$(printf '{"state":%s}' "$(jstr "$ARGO_STATE")")"
-      argo_lock 20 || die_unsup "另一个操作正在进行（锁占用）" '{"lock":true}'
-      tunnel_attach; local arc=$?
-      argo_unlock
-      case "$arc" in
-        0) respond "OK" "node attached" 0 ;;
-        2) respond "INVALID_ARGUMENT" "参数错误" 2 ;;
-        3) respond "UNSUPPORTED" "内核不支持 server node set-endpoint（未做任何改动）" 3 ;;
-        6) respond "KERNEL_TIMEOUT" "内核 set-endpoint 超时" 6 ;;
-        *) respond "ATTACH_FAILED" "内核回写失败（未假装改动）" 1 ;;
+      case "$ATTACH_KIND" in
+        kernel-node)
+          [ -n "$ATTACH_NODE" ] || die_arg "tunnel attach 需要 --node <node_key>" '{"field":"node"}'
+          [ -n "$ATTACH_PROJECT" ] || die_arg "tunnel attach 需要 --project <kernel>" '{"field":"project"}'
+          kernel_project_normalize "$ATTACH_PROJECT" >/dev/null 2>&1 || \
+            die_arg "未知内核：${ATTACH_PROJECT}（xray|mihomo|sing-box|hysteria2）" \
+              "$(printf '{"project":%s}' "$(jstr "$ATTACH_PROJECT")")"
+          kernel_node_valid "$ATTACH_NODE" || \
+            die_arg "节点名不合法（只允许字母数字._:@+- ，不含空白）" \
+              "$(printf '{"node":%s}' "$(jstr "$ATTACH_NODE")")"
+          [ -n "$ATTACH_PORT" ] || ATTACH_PORT="$ARGO_DEF_ATTACH_PORT"
+          argo_valid_port "$ATTACH_PORT" || \
+            die_arg "--port 必须是 1-65535 的整数" "$(printf '{"value":%s}' "$(jstr "$ATTACH_PORT")")"
+          local attach_proj
+          attach_proj=$(kernel_project_normalize "$ATTACH_PROJECT")
+          if ! kernel_project_supports_cdn "$attach_proj"; then
+            die_unsup "${attach_proj} 是 UDP/QUIC 协议，Cloudflare CDN 不转发 UDP，不能挂到 Argo" \
+              "$(printf '{"project":%s,"supported":false,"hint":"hysteria2/tuic 只能直连服务器 IP:端口"}' "$(jstr "$attach_proj")")"
+          fi
+          argo_dirs || die_unsup "无法创建状态目录（权限不足）" "$(printf '{"state":%s}' "$(jstr "$ARGO_STATE")")"
+          argo_lock 20 || die_unsup "另一个操作正在进行（锁占用）" '{"lock":true}'
+          tunnel_attach; local arc=$?
+          argo_unlock
+          case "$arc" in
+            0) respond "OK" "node attached" 0 ;;
+            2) respond "INVALID_ARGUMENT" "参数错误" 2 ;;
+            3) respond "UNSUPPORTED" "内核不支持 server node set-endpoint（未做任何改动）" 3 ;;
+            6) respond "KERNEL_TIMEOUT" "内核 set-endpoint 超时" 6 ;;
+            *) respond "ATTACH_FAILED" "内核回写失败（未假装改动）" 1 ;;
+          esac
+          ;;
+        local-service)
+          [ -n "$ATTACH_SERVICE" ] || die_arg "local-service 需要 --service http://127.0.0.1:8080" '{"field":"service"}'
+          [ -n "$ATTACH_HOST" ] || die_arg "local-service 需要 --host <hostname>（该服务的公网域名）" '{"field":"host"}'
+          [ -n "$ATTACH_PATH" ] || ATTACH_PATH="/"
+          LS_SERVICE="$ATTACH_SERVICE"; LS_HOST="$ATTACH_HOST"; LS_PATH="$ATTACH_PATH"; LS_SERVICE_NAME="$ATTACH_SERVICE_NAME"
+          argo_dirs || die_unsup "无法创建状态目录（权限不足）" "{\"state\":$(jstr "$ARGO_STATE")}"
+          argo_lock 20 || die_unsup "另一个操作正在进行（锁占用）" '{"lock":true}'
+          link_attach_local_service; local lrc=$?
+          argo_unlock
+          case "$lrc" in
+            0) respond "OK" "local service attached" 0 ;;
+            2) respond "INVALID_ARGUMENT" "参数错误" 2 ;;
+            3) respond "UNSUPPORTED" "该隧道不支持 ingress（quick）" 3 ;;
+            *) respond "ATTACH_FAILED" "挂载失败" 1 ;;
+          esac
+          ;;
+        *)
+          die_arg "未知 --kind：$ATTACH_KIND（kernel-node|local-service）" \
+            "{\"kind\":$(jstr "$ATTACH_KIND"),\"allowed\":[\"kernel-node\",\"local-service\"]}"
+          ;;
       esac
       ;;
     ""|-h|--help|help) usage; return 0 ;;
     *) die_arg "未知 tunnel 子命令: $sub" "{\"subcommand\":$(jstr "$sub")}" ;;
   esac
+}
+
+# attach 参数（兼容旧的 --node/--project/--port，新增 --kind/--name/--host/--path/--service）
+parse_attach_flags() {
+  local saw_name=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --node)    ATTACH_NODE="${2:-}"; shift 2 ;;
+      --project) ATTACH_PROJECT="${2:-}"; shift 2 ;;
+      --port)    ATTACH_PORT="${2:-}"; shift 2 ;;
+      --kind)    ATTACH_KIND="${2:-}"; shift 2 ;;
+      --host)    ATTACH_HOST="${2:-}"; shift 2 ;;
+      --path)    ATTACH_PATH="${2:-}"; shift 2 ;;
+      --service) ATTACH_SERVICE="${2:-}"; shift 2 ;;
+      --service-name) ATTACH_SERVICE_NAME="${2:-}"; shift 2 ;;
+      --name)    ARGO_NAME="${2:-}"; saw_name=1; shift 2 ;;
+      --tunnel)  ARGO_NAME="${2:-}"; saw_name=1; shift 2 ;;
+      --json) JSON_MODE=1; shift ;;
+      *) die_arg "未知参数: $1" "$(printf '{"arg":%s}' "$(jstr "$1")")" ;;
+    esac
+  done
+  : "$saw_name"   # 仅用于兼容 --tunnel 别名时的可读性，无副作用
+  return 0
+}
+
+# ------------------------------------------------------------
+# health：默认只查 default；--name 查一条；--all 逐条聚合
+# ------------------------------------------------------------
+cmd_health() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --name) ARGO_NAME="${2:-}"; shift 2 ;;
+      --all)  HEALTH_ALL=1; shift ;;
+      --json) JSON_MODE=1; shift ;;
+      *) die_arg "未知参数: $1" "{\"arg\":$(jstr "$1")}" ;;
+    esac
+  done
+  argo_dirs || true
+  if [ "$HEALTH_ALL" != "1" ]; then
+    scope_for_name "${ARGO_NAME:-default}"
+    tunnel_health
+    ARGO_OUT_DATA=$(argo_json_append "$ARGO_OUT_DATA" "\"tunnel\":$(jstr "$ARGO_TUNNEL_NAME")")
+    respond "OK" "argo health"
+    return 0
+  fi
+  # --all：逐条跑（子进程隔离作用域），只聚合必要字段
+  local n out="" c=0 j r dom ch re acts
+  while IFS= read -r n; do
+    [ -n "$n" ] || continue
+    j=$(ARGO_TUNNEL_NAME="$n" ARGO_ETC_DIR="$ARGO_ETC_BASE" ARGO_STATE_DIR="$ARGO_STATE_BASE" \
+        bash "$SELF_DIR/kctl.sh" health --json 2>/dev/null)
+    r=$(jget "$j" running); dom=$(jget "$j" domain); ch=$(jget "$j" domain_changed)
+    re=$(jget "$j" restarted); acts=$(jget "$j" actions)
+    out="${out:+$out,}{\"name\":$(jstr "$n"),\"running\":$(jbool "$r"),\"domain\":$(jstr_or_null "$dom"),\"domain_changed\":$(jbool "$ch"),\"restarted\":$(jbool "$re"),\"actions\":$(jstr "$acts")}"
+    c=$((c + 1))
+  done <<EOF
+$(tunnel_names_all)
+EOF
+  ARGO_OUT_DATA=$(printf '{"all":true,"count":%s,"tunnels":[%s]}' "$(jnum "$c")" "$out")
+  respond "OK" "argo health (all)"
 }
 
 # ============================================================
@@ -361,17 +673,22 @@ cmd="${1:-}"; [ $# -gt 0 ] && shift
 case "$cmd" in
   version)      [ $# -eq 0 ] || die_arg "version 不接受参数" "{\"arg\":$(jstr "${1:-}")}"; cmd_version ;;
   capabilities) [ $# -eq 0 ] || die_arg "capabilities 不接受参数" "{\"arg\":$(jstr "${1:-}")}"; cmd_capabilities ;;
-  status)       [ $# -eq 0 ] || die_arg "status 不接受参数" "{\"arg\":$(jstr "${1:-}")}"; cmd_status ;;
-  health)       argo_dirs || true; tunnel_health; respond "OK" "argo health" ;;
+  status)       cmd_status "$@" ;;
+  health)       cmd_health "$@" ;;
   journal)
     while [ $# -gt 0 ]; do
       case "$1" in
         --limit) JOURNAL_LIMIT="${2:-}"; shift 2 ;;
+        --name)  ARGO_NAME="${2:-}"; shift 2 ;;
+        --json)  JSON_MODE=1; shift ;;
         *) die_arg "未知参数: $1" "{\"arg\":$(jstr "$1")}"; exit 2 ;;
       esac
     done
     cmd_journal ;;
-  tunnel) cmd_tunnel "$@" ;;
+  tunnel)  cmd_tunnel "$@" ;;
+  tunnels) cmd_tunnels "$@" ;;
+  route)   cmd_route "$@" ;;
+  links)   cmd_links "$@" ;;
   ""|-h|--help|help) usage ;;
   *) die_arg "未知命令: $cmd" "{\"command\":$(jstr "$cmd")}" ;;
 esac
