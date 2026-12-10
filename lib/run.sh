@@ -22,6 +22,22 @@
 set -uo pipefail
 
 _libdir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# R1 真机缺陷（2026-12-10）：本文件被 install.sh 复制成 $PREFIX/bin/argo-run，
+# 此时 dirname = /opt/argo/bin，同级**没有** common.sh →
+# `conf_get/argo_cf_bin: command not found`，cloudflared 根本没被拉起，
+# unit 每 5s 以 3/NOTIMPLEMENTED 重启，上层只能看到 DOMAIN_TIMEOUT（真因被掩盖）。
+# 解析顺序：同级（源码树里 lib/run.sh 直接跑）→ ARGO_LIB（unit Environment= 显式给）
+#          → 上一级 lib/（装成 bin/argo-run 的布局）→ 安装根下的 lib/。
+if [ ! -f "$_libdir/common.sh" ]; then
+  for _cand in "${ARGO_LIB:-}" "$_libdir/../lib" "${ARGO_PREFIX:-}/lib"; do
+    [ -n "$_cand" ] || continue
+    if [ -f "$_cand/common.sh" ]; then _libdir="$(cd "$_cand" && pwd)"; break; fi
+  done
+fi
+if [ ! -f "$_libdir/common.sh" ]; then
+  echo "argo-run: 找不到 lib/common.sh（试过 ${ARGO_LIB:-<未设置>}、$_libdir/../lib、${ARGO_PREFIX:-<未设置>}/lib）" >&2
+  exit 3
+fi
 # shellcheck source=lib/common.sh
 . "$_libdir/common.sh"
 

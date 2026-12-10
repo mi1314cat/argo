@@ -38,6 +38,10 @@ SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/links.sh
 . "$SELF_DIR/lib/links.sh"
 
+# 内核 kctl 定位所需的路径：显式环境变量 > argo.conf 的 KERNEL_DIR > state 里记过的
+# （health 定时器与 PCC 派发都不带环境变量，只靠 state 才能找到 /root/catmi/<p>）。
+kernel_env_hydrate
+
 ARGO_OUT_DATA="{}"
 JSON_MODE=0
 ARGO_MODE=""
@@ -194,6 +198,8 @@ scope_for_name() {
   tunnel_name_valid "$n" || die_arg "--name 不合法（字母数字._-，≤32 字符）" \
     "{\"name\":$(jstr "$n")}"
   argo_scope_apply "$n"
+  # 作用域变了 → 状态目录也变了，内核路径再从这条隧道的 state 里补一次
+  kernel_env_hydrate
 }
 
 require_tunnel_known() {
@@ -246,11 +252,14 @@ cmd_capabilities() {
   # attach 的真实判据：能找到一个内核 kctl（能力本身在 attach 时再探）
   for kp in xray mihomo sing-box; do
     if k=$(kernel_kctl_find "$kp" 2>/dev/null); then
-      attach_ok=1; kernel_kctl="$k"; break
+      attach_ok=1; kernel_kctl="$k"
+      # 找到就记进 state：health 定时器与 PCC 派发都不带环境变量
+      kernel_kctl_remember "$kp" "$k" >/dev/null 2>&1 || true
+      break
     fi
   done
   if [ "$attach_ok" != "1" ]; then
-    attach_reason="未发现内核 kctl（用 ARGO_KERNEL_KCTL / ARGO_KERNEL_DIR 指定）"
+    attach_reason="未发现内核 kctl（探测过 /opt/<project>、/root/catmi/<project>、ARGO_KERNEL_DIR；可用 ARGO_KERNEL_KCTL 指定）"
   fi
 
   ARGO_OUT_DATA=$(cat <<JSON

@@ -58,8 +58,62 @@ kernel_env_suffix() { printf '%s' "$1" | tr '[:lower:]-' '[:upper:]_'; }
 # ============================================================
 # 内核 kctl 定位
 # 顺序：ARGO_KERNEL_KCTL（显式，测试/多实例）→ ARGO_KERNEL_KCTL_<PROJECT>
-#      → $ARGO_KERNEL_DIR/<project>/kctl.sh → /opt/<project>/kctl.sh → 仓库同级
+#      → state 里记过的路径（health 定时器没有环境变量时的真源）
+#      → $ARGO_KERNEL_DIR/<project>/kctl.sh → /opt/<project>/kctl.sh
+#      → /root/catmi/<project>/kctl.sh（RN 真机的实际布局）
+#      → 仓库同级
+#
+# R1 真机缺陷（2026-12-10）：原来的探测链假设 `/opt/<project>/kctl.sh`，
+# RN 的 xray 装在 /root/catmi/xray → attach UNSUPPORTED，health 定时器又**不带**
+# ARGO_KERNEL_DIR，于是 journal 里真的出现
+#   KERNEL_KCTL_NOT_FOUND | node attach failed; kept previous domain
+# 域名变更就再也回写不到内核。所以：
+#   ① 默认探测链补 /root/catmi/<project>；
+#   ② 找到就 `kernel_kctl_remember` 记进 state，之后 health/sync 不依赖环境变量；
+#   ③ 启动时 `kernel_env_hydrate` 把 state/argo.conf 里的内核路径灌回环境变量。
 # ============================================================
+kernel_kctl_state_key() { printf 'KERNEL_KCTL_%s' "$(kernel_env_suffix "$1")"; }
+
+# state 里记过的内核 kctl 路径（没记过 = 空）
+kernel_kctl_remembered() {
+  state_get "$(kernel_kctl_state_key "$1")" ""
+}
+
+# 把发现结果记进 state（health 定时器与 PCC 派发都不带环境变量，只能靠它）
+kernel_kctl_remember() {
+  local project="$1" path="$2"
+  [ -n "$project" ] && [ -n "$path" ] || return 1
+  state_set "$(kernel_kctl_state_key "$project")" "$path" || return 1
+  state_set KERNEL_KCTL_PROJECT "$project" || true
+  return 0
+}
+
+# 启动时把内核路径灌回环境：argo.conf 的 KERNEL_DIR + state 里记过的逐项目路径。
+# 显式环境变量永远优先（PCC 派发/测试用）。
+kernel_env_hydrate() {
+  local p var val
+  if [ -z "${ARGO_KERNEL_DIR:-}" ]; then
+    val=$(conf_get KERNEL_DIR "")
+    [ -n "$val" ] && export ARGO_KERNEL_DIR="$val"
+  fi
+  for p in xray mihomo sing-box hysteria2; do
+    var="ARGO_KERNEL_KCTL_$(kernel_env_suffix "$p")"
+    [ -n "${!var:-}" ] && continue
+    val=$(kernel_kctl_remembered "$p")
+    if [ -n "$val" ] && [ -x "$val" ]; then export "$var=$val"; fi
+  done
+  return 0
+}
+
+kernel_kctl_candidates() {
+  local project="$1" p
+  [ -n "${ARGO_KERNEL_DIR:-}" ] && printf '%s\n' "${ARGO_KERNEL_DIR}/${project}/kctl.sh"
+  p=$(kernel_kctl_remembered "$project"); [ -n "$p" ] && printf '%s\n' "$p"
+  printf '%s\n' "/opt/${project}/kctl.sh"
+  printf '%s\n' "/root/catmi/${project}/kctl.sh"
+  printf '%s\n' "${ARGO_CODE_DIR}/../${project}/kctl.sh"
+}
+
 kernel_kctl_find() {
   local project="$1" var path
   if [ -n "${ARGO_KERNEL_KCTL:-}" ]; then
@@ -69,12 +123,12 @@ kernel_kctl_find() {
   var="ARGO_KERNEL_KCTL_$(kernel_env_suffix "$project")"
   path="${!var:-}"
   if [ -n "$path" ] && [ -x "$path" ]; then printf '%s' "$path"; return 0; fi
-  if [ -n "${ARGO_KERNEL_DIR:-}" ] && [ -x "${ARGO_KERNEL_DIR}/${project}/kctl.sh" ]; then
-    printf '%s' "${ARGO_KERNEL_DIR}/${project}/kctl.sh"; return 0
-  fi
-  for path in "/opt/${project}/kctl.sh" "${ARGO_CODE_DIR}/../${project}/kctl.sh"; do
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
     if [ -x "$path" ]; then printf '%s' "$path"; return 0; fi
-  done
+  done <<EOF
+$(kernel_kctl_candidates "$project")
+EOF
   return 1
 }
 
@@ -136,9 +190,11 @@ node_attach_apply() {
   ATTACH_ERR_MESSAGE=""
   kctl=$(kernel_kctl_find "$project") || {
     ATTACH_ERR_CODE="KERNEL_KCTL_NOT_FOUND"
-    ATTACH_ERR_MESSAGE="未发现 ${project} 的 kctl.sh（用 ARGO_KERNEL_KCTL / ARGO_KERNEL_DIR 指定）"
+    ATTACH_ERR_MESSAGE="未发现 ${project} 的 kctl.sh（探测过 /opt/${project}、/root/catmi/${project}、ARGO_KERNEL_DIR；也可用 ARGO_KERNEL_KCTL 显式指定）"
     return 3
   }
+  # 找到就记进 state：health 定时器/PCC 派发都不带环境变量，下次只能靠它定位
+  kernel_kctl_remember "$project" "$kctl" >/dev/null 2>&1 || true
   kernel_probe_set_endpoint "$kctl"; probe_rc=$?
   if [ "$probe_rc" = "1" ]; then
     ATTACH_ERR_CODE="UNSUPPORTED"

@@ -26,6 +26,10 @@ SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/tunnel.sh
 . "$SELF_DIR/lib/tunnel.sh"   # 复用 argo_kill_leftovers（唯一实现，不复制粘贴）
 
+# 安装位置（默认与生产一致；显式覆盖便于容器/离线/自动化测试安装到临时树里）
+ARGO_SYSTEMD_DIR="${ARGO_SYSTEMD_DIR:-/etc/systemd/system}"
+ARGO_BIN_DIR="${ARGO_BIN_DIR:-/usr/local/bin}"
+
 ASSUME_YES=0
 DRY_RUN=0
 DO_START=1
@@ -99,8 +103,8 @@ do_uninstall() {
       systemctl stop "argo-tunnel@${_inst}.service" 2>/dev/null || true
       systemctl disable "argo-tunnel@${_inst}.service" 2>/dev/null || true
     done
-    rm -f "/etc/systemd/system/$ARGO_UNIT" "/etc/systemd/system/argo-tunnel@.service" \
-          "/etc/systemd/system/$ARGO_HEALTH_SVC" "/etc/systemd/system/$ARGO_HEALTH_TIMER"
+    rm -f "$ARGO_SYSTEMD_DIR/$ARGO_UNIT" "$ARGO_SYSTEMD_DIR/argo-tunnel@.service" \
+          "$ARGO_SYSTEMD_DIR/$ARGO_HEALTH_SVC" "$ARGO_SYSTEMD_DIR/$ARGO_HEALTH_TIMER"
     systemctl daemon-reload 2>/dev/null || true
   else
     say "   [dry-run] systemctl stop/disable + 删除 $ARGO_UNIT / argo-tunnel@.service / $ARGO_HEALTH_SVC / $ARGO_HEALTH_TIMER"
@@ -145,6 +149,10 @@ do_uninstall() {
   exit 0
 }
 
+if [ "$PURGE" = "1" ] && [ "$UNINSTALL" != "1" ]; then
+  echo "install.sh: --purge 只能和 --uninstall 一起用" >&2
+  exit "$ARGO_E_ARG"
+fi
 [ "$UNINSTALL" = "1" ] && do_uninstall
 
 # ============================================================
@@ -175,11 +183,17 @@ if [ "$DRY_RUN" != "1" ]; then
   mkdir -p "$ARGO_PREFIX/bin" "$ARGO_PREFIX/lib" "$ARGO_PREFIX/panel" || exit "$ARGO_E_INTERNAL"
   url=$(cfd_url "$slug")
   tmpbin="$ARGO_PREFIX/bin/.cloudflared.$$"
-  say "   下载 $url"
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --max-time 180 -o "$tmpbin" "$url" || { rm -f "$tmpbin"; echo "下载失败" >&2; exit "$ARGO_E_INTERNAL"; }
+  if [ -n "${ARGO_CF_SRC:-}" ]; then
+    # 离线/内网安装：给一个已经落地的 cloudflared，就别再下载（也便于自动化测试）
+    say "   使用预置二进制: $ARGO_CF_SRC"
+    cp -f "$ARGO_CF_SRC" "$tmpbin" || { rm -f "$tmpbin"; echo "复制 $ARGO_CF_SRC 失败" >&2; exit "$ARGO_E_INTERNAL"; }
   else
-    wget -qO "$tmpbin" "$url" || { rm -f "$tmpbin"; echo "下载失败" >&2; exit "$ARGO_E_INTERNAL"; }
+    say "   下载 $url"
+    if command -v curl >/dev/null 2>&1; then
+      curl -fsSL --max-time 180 -o "$tmpbin" "$url" || { rm -f "$tmpbin"; echo "下载失败" >&2; exit "$ARGO_E_INTERNAL"; }
+    else
+      wget -qO "$tmpbin" "$url" || { rm -f "$tmpbin"; echo "下载失败" >&2; exit "$ARGO_E_INTERNAL"; }
+    fi
   fi
   chmod 0755 "$tmpbin"
   if ! "$tmpbin" --version >/dev/null 2>&1; then
@@ -202,8 +216,8 @@ run install -m 0755 "$SELF_DIR/panel/menu.sh" "$ARGO_PREFIX/panel/menu.sh"
 # 唯一构造 cloudflared 命令行的入口：systemd 的 ExecStart 指向它（静态单元，切模式不重写）
 run install -m 0755 "$SELF_DIR/lib/run.sh" "$ARGO_PREFIX/bin/argo-run"
 # 终端面板快捷方式（可选，失败不影响）
-run ln -sf "$ARGO_PREFIX/kctl.sh" /usr/local/bin/argo-kctl
-run ln -sf "$ARGO_PREFIX/panel/menu.sh" /usr/local/bin/argo
+run ln -sf "$ARGO_PREFIX/kctl.sh" "$ARGO_BIN_DIR/argo-kctl"
+run ln -sf "$ARGO_PREFIX/panel/menu.sh" "$ARGO_BIN_DIR/argo"
 
 step "4/6 写配置与目录"
 if [ "$DRY_RUN" != "1" ]; then
@@ -248,6 +262,9 @@ StartLimitIntervalSec=0
 Type=simple
 # token 只从这里进环境变量，不进 argv / 不进 unit 文件内容
 EnvironmentFile=-$ARGO_TOKEN_ENV
+# argo-run 装成 bin/argo-run 后，库在 ../lib；显式给一份 ARGO_LIB 做双保险
+# （R1 真机缺陷 #3：没有它时会 `conf_get: command not found` → unit 3/NOTIMPLEMENTED）
+Environment=ARGO_LIB=$ARGO_PREFIX/lib
 ExecStart=$ARGO_PREFIX/bin/argo-run
 Restart=always
 RestartSec=5
@@ -313,6 +330,9 @@ Environment=ARGO_ETC_DIR=$ARGO_ETC
 Environment=ARGO_STATE_DIR=$ARGO_STATE
 # 每个 instance 自己的 token（0600），不进 argv / 不进单元内容
 EnvironmentFile=-$ARGO_ETC/tunnels/%i/token.env
+# argo-run 装成 bin/argo-run 后，库在 ../lib；显式给一份 ARGO_LIB 做双保险
+# （R1 真机缺陷 #3：没有它时会 `conf_get: command not found` → unit 3/NOTIMPLEMENTED）
+Environment=ARGO_LIB=$ARGO_PREFIX/lib
 ExecStart=$ARGO_PREFIX/bin/argo-run
 Restart=always
 RestartSec=5
@@ -332,13 +352,14 @@ UNIT
 )
 
 if [ "$DRY_RUN" != "1" ]; then
-  printf '%s\n' "$unit_tunnel"     >"/etc/systemd/system/$ARGO_UNIT"
-  printf '%s\n' "$unit_health_svc" >"/etc/systemd/system/$ARGO_HEALTH_SVC"
-  printf '%s\n' "$unit_health_timer" >"/etc/systemd/system/$ARGO_HEALTH_TIMER"
-  printf '%s\n' "$unit_tunnel_multi" >"/etc/systemd/system/argo-tunnel@.service"
-  chmod 0644 "/etc/systemd/system/$ARGO_UNIT" "/etc/systemd/system/argo-tunnel@.service" \
-             "/etc/systemd/system/$ARGO_HEALTH_SVC" "/etc/systemd/system/$ARGO_HEALTH_TIMER"
-  say "   写入 /etc/systemd/system/{$ARGO_UNIT,argo-tunnel@.service,$ARGO_HEALTH_SVC,$ARGO_HEALTH_TIMER}"
+  mkdir -p "$ARGO_SYSTEMD_DIR" 2>/dev/null || true
+  printf '%s\n' "$unit_tunnel"     >"$ARGO_SYSTEMD_DIR/$ARGO_UNIT"
+  printf '%s\n' "$unit_health_svc" >"$ARGO_SYSTEMD_DIR/$ARGO_HEALTH_SVC"
+  printf '%s\n' "$unit_health_timer" >"$ARGO_SYSTEMD_DIR/$ARGO_HEALTH_TIMER"
+  printf '%s\n' "$unit_tunnel_multi" >"$ARGO_SYSTEMD_DIR/argo-tunnel@.service"
+  chmod 0644 "$ARGO_SYSTEMD_DIR/$ARGO_UNIT" "$ARGO_SYSTEMD_DIR/argo-tunnel@.service" \
+             "$ARGO_SYSTEMD_DIR/$ARGO_HEALTH_SVC" "$ARGO_SYSTEMD_DIR/$ARGO_HEALTH_TIMER"
+  say "   写入 $ARGO_SYSTEMD_DIR/{$ARGO_UNIT,argo-tunnel@.service,$ARGO_HEALTH_SVC,$ARGO_HEALTH_TIMER}"
   if argo_systemd_ok; then
     systemctl daemon-reload || say "   warning: daemon-reload 失败"
     # health 定时器常开：隧道没在跑时它什么也不做（INTENT!=running 直接跳过）
@@ -348,17 +369,23 @@ if [ "$DRY_RUN" != "1" ]; then
     say "   未检测到运行中的 systemd：单元已写好，稍后 systemd 起来会生效"
   fi
 else
-  say "   [dry-run] 写 unit（含多隧道模板 argo-tunnel@.service）到 /etc/systemd/system/，daemon-reload，enable $ARGO_HEALTH_TIMER"
+  say "   [dry-run] 写 unit（含多隧道模板 argo-tunnel@.service）到 $ARGO_SYSTEMD_DIR/，daemon-reload，enable $ARGO_HEALTH_TIMER"
 fi
 
 step "6/6 自检"
 if [ "$DRY_RUN" != "1" ]; then
-  # 自检只读，不启动隧道
-  "$ARGO_PREFIX/bin/argo-run" >/dev/null 2>&1
+  # 布局检查（R1 缺陷 #3 的回归点：argo-run 必须能找到 lib/common.sh）
+  if [ -f "$ARGO_PREFIX/lib/common.sh" ] && [ -f "$ARGO_PREFIX/bin/argo-run" ]; then
+    say "   布局: $ARGO_PREFIX/bin/argo-run + $ARGO_PREFIX/lib/common.sh 都在"
+  else
+    say "   warning: 安装布局不完整（bin/argo-run 或 lib/common.sh 缺失）"
+  fi
+  # 自检只读：ARGO_DRY_RUN=1 保证**不**真的拉起 cloudflared（否则会白占一条 quick 隧道）
+  ARGO_DRY_RUN=1 "$ARGO_PREFIX/bin/argo-run" >/dev/null 2>&1
   rc=$?
   case "$rc" in
     2) say "   argo-run: 尚未配置 MODE（正常，等 kctl tunnel start）" ;;
-    3) say "   argo-run: cloudflared 不可用 —— 安装可能失败" ;;
+    3) say "   argo-run: cloudflared 不可用或找不到 lib/common.sh —— 安装可能失败" ;;
     0|*) say "   argo-run: 就绪" ;;
   esac
   ARGO_CONF="$ARGO_CONF" ARGO_STATE_DIR="$ARGO_STATE" ARGO_ETC_DIR="$ARGO_ETC" \
@@ -367,10 +394,37 @@ else
   say "   [dry-run] 跳过"
 fi
 
-if [ "$DO_START" = "1" ] && [ "$DRY_RUN" != "1" ]; then
-  # 注意：这里**不**自动选择隧道方式/不自动启动隧道（避免装完就占用临时隧道配额）。
-  # 但把 intent 记录为 stopped，保证 health 定时器不会莫名拉起。
-  ARGO_STATE_DIR="$ARGO_STATE" "$ARGO_PREFIX/kctl.sh" status --json >/dev/null 2>&1 || true
+# ------------------------------------------------------------
+# --no-start / start 参数的真实接线（R1 真机缺陷 #6）
+#   * PCC 的面板参数 `start` 由 manifest 翻成 `--no-start`（false 时）；
+#     以前 install.sh 收下了这个参数却什么也不做 → 单元永远是 disabled/inactive。
+#   * 语义：start=1 且 argo.conf 里已有 MODE（= 之前配过隧道）→ 真启动；
+#            start=1 但没配过 MODE → 只能 enable（没有隧道方式可启动，quick 会白占配额）；
+#            start=0（--no-start）→ 明确 disable + intent=stopped，装完不启。
+# ------------------------------------------------------------
+if [ "$DRY_RUN" != "1" ]; then
+  _mode_conf=$(conf_get MODE "")
+  if [ "$DO_START" = "1" ]; then
+    if argo_systemd_ok; then
+      systemctl enable "$ARGO_UNIT" >/dev/null 2>&1 || say "   warning: enable $ARGO_UNIT 失败"
+    fi
+    if [ -n "$_mode_conf" ]; then
+      ARGO_STATE_DIR="$ARGO_STATE" ARGO_ETC_DIR="$ARGO_ETC" \
+        "$ARGO_PREFIX/kctl.sh" tunnel restart --json >/dev/null 2>&1 \
+        && say "   已启动隧道（MODE=$_mode_conf）" \
+        || say "   warning: 启动隧道失败（MODE=$_mode_conf），用 kctl.sh tunnel start 重试"
+    else
+      ARGO_STATE_DIR="$ARGO_STATE" "$ARGO_PREFIX/kctl.sh" status --json >/dev/null 2>&1 || true
+      say "   已 enable $ARGO_UNIT；尚未配置 MODE（用 kctl.sh tunnel start --tunnel quick|named）"
+    fi
+  else
+    if argo_systemd_ok; then
+      systemctl disable "$ARGO_UNIT" >/dev/null 2>&1 || true
+    fi
+    # intent=stopped：保证 health 定时器不会把刚装好的机器莫名拉起
+    ARGO_STATE_DIR="$ARGO_STATE" "$ARGO_PREFIX/kctl.sh" tunnel stop --json >/dev/null 2>&1 || true
+    say "   只装不启（--no-start）：$ARGO_UNIT 已落盘但不 enable、不启动"
+  fi
 fi
 
 step "完成"

@@ -93,7 +93,7 @@ sup_start() {
     systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl enable "$ARGO_UNIT" >/dev/null 2>&1 || true
     systemctl restart "$ARGO_UNIT" || return 1
-    if [ -f "/etc/systemd/system/$ARGO_HEALTH_TIMER" ] || [ -f "/etc/systemd/system/$ARGO_HEALTH_SVC" ]; then
+    if [ -f "$ARGO_SYSTEMD_DIR/$ARGO_HEALTH_TIMER" ] || [ -f "$ARGO_SYSTEMD_DIR/$ARGO_HEALTH_SVC" ]; then
       systemctl enable --now "$ARGO_HEALTH_TIMER" >/dev/null 2>&1 || true
     fi
     return 0
@@ -246,6 +246,16 @@ tunnel_start() {
   # 日志按大小轮转（单文件 5MB，留 1 份）
   argo_rotate_log "$ARGO_CF_LOG" 5242880
 
+  # ★ 本轮日志起点（R1 缺陷 #4）：quick 域名必须从**本轮新增**的日志里抓。
+  #   不记 offset 就会把上一轮域名当成本轮域名返回（旧域名当时公网 530）。
+  local _logoff=0 _oldsize=0 _old_domain=""
+  _old_domain=$(domain_current_get)
+  if [ -f "$ARGO_CF_LOG" ]; then
+    _oldsize=$(wc -c <"$ARGO_CF_LOG" 2>/dev/null | tr -d ' ')
+    argo_is_uint "$_oldsize" || _oldsize=0
+    _logoff="$_oldsize"
+  fi
+
   started_utc=$(argo_utc)
   state_set MODE "$mode"
   state_set PORT "$port"
@@ -269,9 +279,16 @@ tunnel_start() {
   }
 
   if [ "$mode" = "quick" ]; then
-    if domain=$(domain_wait "$timeout"); then
+    local wait_same=0
+    if domain=$(domain_wait_new "$timeout" "$_logoff" "$_old_domain"); then
+      wait_same="${ARGO_DOMAIN_WAIT_SAME:-0}"
+      # changed=1 表示"域名与上一轮不同"（domain_record 返回 1）。
+      # 本轮抓到的域名与旧域名相同时（wait_same=1，罕见），changed 保持 0。
       domain_record "$domain" "quick" || changed=1
-      state_set DOMAIN_AT "$(argo_utc)"
+      [ "$wait_same" = "1" ] && changed=0
+      # domain_age_s 必须从**新域名首次出现**的时间算（domain_record 已写 DOMAIN_AT）；
+      # 这里只在新域名上再对齐一次，域名没变时不重置年龄（否则 age 永远是 0）。
+      [ "$changed" = "1" ] && state_set DOMAIN_AT "$(argo_utc)"
       journal_add "domain_obtained" "OK" "quick tunnel ready" "" "$domain"
       # 首次拿到或变更 → 立刻回写一次订阅 + 已挂载节点/服务（契约 §4.2）
       ARGO_SYNC_QUIET=1 tunnel_sync >/dev/null 2>&1 && sync_ok=1
