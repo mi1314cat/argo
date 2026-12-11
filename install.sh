@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install.sh —— 装 cloudflared + 落 systemd 单元（Restart=always / RestartSec=5）
+# install.sh —— 装 cloudflared + 落 systemd 单元（Restart=always / RestartSec=30）
 #
 # 用法：
 #   bash install.sh --yes                 # 非交互安装（TUI 与 PCC 都用这个）
@@ -248,7 +248,7 @@ else
   say "   [dry-run] mkdir -p $ARGO_ETC $ARGO_STATE/subscription; 写 $ARGO_CONF; touch $ARGO_TOKEN_ENV(0600)"
 fi
 
-step "5/6 落 systemd 单元（Restart=always / RestartSec=5）"
+step "5/6 落 systemd 单元（Restart=always / RestartSec=30）"
 unit_tunnel=$(cat <<UNIT
 [Unit]
 Description=Argo Tunnel (cloudflared) — managed by kctl.sh
@@ -267,7 +267,12 @@ EnvironmentFile=-$ARGO_TOKEN_ENV
 Environment=ARGO_LIB=$ARGO_PREFIX/lib
 ExecStart=$ARGO_PREFIX/bin/argo-run
 Restart=always
-RestartSec=5
+# RestartSec=5 在"被 Cloudflare 429 限流"时会把限流刷成持续失败（自己打自己）：
+# cloudflared 每 5s 重新申请一次 quick 隧道，只会让限流窗口更长。
+# 改成 30s：拿到域名后进程是长活的，正常重连不受影响，限流时又给了恢复窗口。
+# （[Unit] 里的 StartLimitIntervalSec=0 是**故意**保留的：不因为"重启太频繁"被 systemd
+#   永久放弃；节奏交给 RestartSec 与 health 定时器的退避控制。）
+RestartSec=30
 KillSignal=SIGTERM
 TimeoutStopSec=20
 StandardOutput=append:$ARGO_CF_LOG
@@ -335,7 +340,12 @@ EnvironmentFile=-$ARGO_ETC/tunnels/%i/token.env
 Environment=ARGO_LIB=$ARGO_PREFIX/lib
 ExecStart=$ARGO_PREFIX/bin/argo-run
 Restart=always
-RestartSec=5
+# RestartSec=5 在"被 Cloudflare 429 限流"时会把限流刷成持续失败（自己打自己）：
+# cloudflared 每 5s 重新申请一次 quick 隧道，只会让限流窗口更长。
+# 改成 30s：拿到域名后进程是长活的，正常重连不受影响，限流时又给了恢复窗口。
+# （[Unit] 里的 StartLimitIntervalSec=0 是**故意**保留的：不因为"重启太频繁"被 systemd
+#   永久放弃；节奏交给 RestartSec 与 health 定时器的退避控制。）
+RestartSec=30
 KillSignal=SIGTERM
 TimeoutStopSec=20
 # systemd >= 236 才会在 StandardOutput 路径里展开 %i

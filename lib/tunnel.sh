@@ -303,11 +303,35 @@ tunnel_start() {
       ARGO_OUT_DATA="${ARGO_OUT_DATA},\"name\":$(jstr "$ARGO_TUNNEL_NAME"),\"tunnel\":$(jstr "$ARGO_TUNNEL_NAME")}"
       return 0
     fi
-    journal_add "start_failed" "DOMAIN_TIMEOUT" "quick tunnel gave no domain in ${timeout}s"
-    last_error_set "DOMAIN_TIMEOUT" "quick tunnel gave no domain in ${timeout}s"
-    ARGO_OUT_DATA=$(printf '{"mode":"quick","running":true,"supervisor":%s,"domain":"","port":%s,"origin":{"port":%s,"proto":%s,"host":%s,"url":%s},"hint":"守护在跑，域名未出；health 定时器会继续重试"}' \
+    # 区分"就是慢"和"被 Cloudflare 限流"：后者的日志里是
+    # `quick tunnel provisioning failed with status 429`。这两件事对用户的意义完全不同
+    # —— 前者等等就好，后者**再重启也没用**，只能等限流窗口过去或改用 named 隧道。
+    # 2026-12-12 RN 实测：systemd 固定 RestartSec=5 时，429 会被自己刷成持续失败，
+    # 而面板只看到一个 exit-code 循环，完全看不出原因。
+    local _cflog="" _429=0
+    for _cand in "${ARGO_STATE_DIR:-/var/lib/argo}/cloudflared.log" \
+                 "${ARGO_STATE_DIR:-/var/lib/argo}/tunnels/${ARGO_TUNNEL_NAME:-default}/cloudflared.log"; do
+        [ -f "$_cand" ] || continue
+        _cflog="$_cand"; break
+    done
+    if [ -n "$_cflog" ] && tail -n 80 "$_cflog" 2>/dev/null | grep -qi "provisioning failed with status 429"; then
+        _429=1
+    fi
+    if [ "$_429" -eq 1 ]; then
+        journal_add "start_failed" "RATE_LIMITED" \
+            "Cloudflare 拒绝新建 quick 隧道（HTTP 429 限流）：重启无用，需等待限流窗口或改用 named 隧道"
+        last_error_set "RATE_LIMITED" \
+            "Cloudflare 对 quick 隧道限流（429），本次没能拿到域名；这不是本机故障 —— 等一段时间再试，或改用 named 隧道（需要 CF token）"
+    else
+        journal_add "start_failed" "DOMAIN_TIMEOUT" "quick tunnel gave no domain in ${timeout}s"
+        last_error_set "DOMAIN_TIMEOUT" "quick tunnel gave no domain in ${timeout}s"
+    fi
+    local _no_domain_hint="守护在跑，域名未出；health 定时器会继续重试"
+    [ "$_429" -eq 1 ] && _no_domain_hint="被 Cloudflare 限流（429），等窗口过去或改用 named 隧道"
+    ARGO_OUT_DATA=$(printf '{"mode":"quick","running":true,"supervisor":%s,"domain":"","port":%s,"origin":{"port":%s,"proto":%s,"host":%s,"url":%s},"hint":%s}' \
       "$(jstr "$sup")" "$(jnum "$port")" \
-      "$(jnum "$origin_port")" "$(jstr "$origin_proto")" "$(jstr "$origin_host")" "$(jstr "$origin_url")")
+      "$(jnum "$origin_port")" "$(jstr "$origin_proto")" "$(jstr "$origin_host")" "$(jstr "$origin_url")" \
+      "$(jstr "$_no_domain_hint")")
     return 6
   fi
 
@@ -703,9 +727,21 @@ tunnel_health() {
         state_set PROBE_FAILS "$fails"
         journal_add "probe_failed" "PROBE_FAILED" "http=${ARGO_PROBE_CODE:-000} (${fails}/${probe_fail_limit})" "" "$domain"
         if [ "$fails" -ge "$probe_fail_limit" ]; then
+          # 关键：**探测失败不等于隧道坏了**。
+          # 探测是从**本机**去访问自己的公网域名；很多 VPS 的出站策略会挡住这条回路
+          # （2026-12-12 RN 实测：本机 curl 自己域名 000，而从外网访问同一个域名是 200）。
+          # 以前这里连续 3 次失败就 sup_restart → 把一条**正常工作**的隧道反复打断，
+          # 顺带把 Cloudflare 的 quick 隧道配额刷成 429，形成"越修越坏"的循环。
+          # 现在：只记录（journal + last_error，面板能看到），默认**不重启**；
+          # 确需"探测失败就重启"的部署显式设 ARGO_PROBE_RESTART=1。
           last_error_set "PROBE_FAILED" "domain $domain unreachable (http=${ARGO_PROBE_CODE:-000})"
           state_set PROBE_FAILS "0"
-          if sup_restart; then restarted=1; actions="${actions:+$actions,}probe_restart"; fi
+          if [ "${ARGO_PROBE_RESTART:-0}" = "1" ]; then
+            if sup_restart; then restarted=1; actions="${actions:+$actions,}probe_restart"; fi
+          else
+            journal_add "probe_no_restart" "OK" \
+              "probe failed ${probe_fail_limit} times but restart disabled (ARGO_PROBE_RESTART=0): 本机可能到不了自己的公网域名，重启只会打断正常隧道"
+          fi
         fi
       else
         state_set PROBE_FAILS "0"
