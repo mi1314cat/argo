@@ -64,6 +64,18 @@ json_ok() { # json_ok <说明> <json>
 echo "== 0 环境隔离 =="
 echo "  ARGO_STATE_DIR=$ARGO_STATE_DIR"
 check "kctl.sh 可执行" "[ -x '$REPO_DIR/kctl.sh' ]"
+# 命名隧道是模板实例：只有 argo-tunnel@.service，没有 argo-tunnel@<name>.service 文件。
+mkdir -p "$TMP/units"; : >"$TMP/units/argo-tunnel@.service"
+if ( export ARGO_SYSTEMD_DIR="$TMP/units"; . "$REPO_DIR/lib/common.sh"; argo_scope_apply home; argo_unit_exists ); then
+  ok "命名隧道：模板 argo-tunnel@.service 存在时 argo_unit_exists=true"
+else
+  bad "命名隧道：模板存在但 argo_unit_exists=false（named start 会 UNSUPPORTED）"
+fi
+if ( export ARGO_SYSTEMD_DIR="$TMP/no-units"; . "$REPO_DIR/lib/common.sh"; argo_scope_apply home; argo_unit_exists ); then
+  bad "命名隧道：没有模板时 argo_unit_exists 不应为 true"
+else
+  ok "命名隧道：没有模板时 argo_unit_exists=false"
+fi
 
 echo "== 1 version / capabilities（如实判据）=="
 j=$(KC version --json); json_ok "version" "$j"

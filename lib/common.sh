@@ -308,7 +308,19 @@ argo_supervisor() {
 }
 
 argo_unit_exists() {
-  [ -f "$ARGO_SYSTEMD_DIR/$ARGO_UNIT" ] || [ -f "$ARGO_ETC/$ARGO_UNIT" ]
+  [ -f "$ARGO_SYSTEMD_DIR/$ARGO_UNIT" ] && return 0
+  [ -f "$ARGO_ETC/$ARGO_UNIT" ] && return 0
+  # 命名隧道用模板实例 argo-tunnel@<name>.service：落盘的是模板文件
+  # argo-tunnel@.service，systemd 不会为每个实例生成静态单元文件。
+  # 只查实例路径会让 named 永远被判定「单元未落地」（RN 2026-12-15 用户点建
+  # tunnel-01 时复现，create 成功 start 返回 UNSUPPORTED）。
+  case "$ARGO_UNIT" in
+    *@*.service)
+      local _tpl="${ARGO_UNIT%%@*}@.service"
+      [ -f "$ARGO_SYSTEMD_DIR/$_tpl" ] || [ -f "$ARGO_ETC/$_tpl" ]
+      return $? ;;
+  esac
+  return 1
 }
 
 # ============================================================
