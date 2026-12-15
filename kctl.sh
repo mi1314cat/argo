@@ -37,6 +37,8 @@ SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SELF_DIR/lib/tunnels.sh"
 # shellcheck source=lib/links.sh
 . "$SELF_DIR/lib/links.sh"
+# shellcheck source=lib/login.sh
+. "$SELF_DIR/lib/login.sh"
 
 # 内核 kctl 定位所需的路径：显式环境变量 > argo.conf 的 KERNEL_DIR > state 里记过的
 # （health 定时器与 PCC 派发都不带环境变量，只靠 state 才能找到 /root/catmi/<p>）。
@@ -75,6 +77,17 @@ ROUTE_OHOST=""
 ROUTE_STATIC_DIR=""
 ROUTE_STATIC_PORT=""
 HEALTH_ALL=0
+# 网页授权（cert.pem）与本地 named 隧道创建
+CFLOGIN_STATUS=0
+CFLOGIN_CERT=""
+CFLOGIN_TIMEOUT=""
+CFLOGIN_FORCE=0
+CREATE_HOSTNAME=""
+CREATE_CERT=""
+CREATE_ORIGIN_PORT=""
+CREATE_ORIGIN_PROTO=""
+CREATE_ORIGIN_HOST=""
+CREATE_OVERWRITE_DNS=0
 
 usage() {
   cat <<'EOF'
@@ -96,6 +109,13 @@ kctl.sh —— Argo 隧道机器接口（schema 1）
                         --host svc.example.com [--path /] [--name <t>]
                         [--service-name NAME] --json
         # 把任意内网服务挂到隧道上（同时补一条 ingress 路由）
+  kctl.sh tunnel login [--origincert PATH] [--timeout S] [--force] --json
+                        # 网页授权（cert.pem）；立即返回 {url,state:"waiting",...}
+  kctl.sh tunnel login --status --json     # waiting|done|failed|expired
+  kctl.sh tunnel create --name <t> --hostname <h> [--cert PATH]
+                        [--origin-port N] [--origin-proto http|https]
+                        [--origin-host 127.0.0.1] [--overwrite-dns] --json
+                        # 用本地 cert.pem 建 named 隧道 + DNS + 本地 ingress（幂等）
   kctl.sh tunnel stop|restart|domain  [--name <t>] --json
   kctl.sh tunnel sync    [--name <t>] --json    # 逐条给 links[].status/reason
   kctl.sh tunnel rollback [--name <t>] --json
@@ -180,6 +200,37 @@ parse_start_flags() {
   return 0
 }
 
+parse_login_flags() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --status) CFLOGIN_STATUS=1; shift ;;
+      --origincert|--cert) CFLOGIN_CERT="${2:-}"; shift 2 ;;
+      --timeout) CFLOGIN_TIMEOUT="${2:-}"; shift 2 ;;
+      --force) CFLOGIN_FORCE=1; shift ;;
+      --json) JSON_MODE=1; shift ;;
+      *) die_arg "未知参数: $1" "{\"arg\":$(jstr "$1")}" ;;
+    esac
+  done
+  return 0
+}
+
+parse_create_flags() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --name) ARGO_NAME="${2:-}"; shift 2 ;;
+      --hostname|--host) CREATE_HOSTNAME="${2:-}"; shift 2 ;;
+      --cert|--origincert) CREATE_CERT="${2:-}"; shift 2 ;;
+      --origin-port|--port) CREATE_ORIGIN_PORT="${2:-}"; shift 2 ;;
+      --origin-proto) CREATE_ORIGIN_PROTO="${2:-}"; shift 2 ;;
+      --origin-host) CREATE_ORIGIN_HOST="${2:-}"; shift 2 ;;
+      --overwrite-dns) CREATE_OVERWRITE_DNS=1; shift ;;
+      --json) JSON_MODE=1; shift ;;
+      *) die_arg "未知参数: $1" "{\"arg\":$(jstr "$1")}" ;;
+    esac
+  done
+  return 0
+}
+
 # 只吃 --name 的子命令（stop/restart/domain/sync/rollback/journal/health）
 parse_name_only() {
   while [ $# -gt 0 ]; do
@@ -231,11 +282,32 @@ JSON
 cmd_capabilities() {
   local bin sup start_ok named_ok reason domain_sync_ok unit_ok keep cfver
   local attach_ok=0 attach_reason="" kernel_kctl="" kp k
+  local cf_cert cf_cert_ok=0 cf_account="" cf_zone=""
+  local login_ok=0 login_reason="" login_state="none" create_ok=0 create_reason=""
   bin=$(argo_cf_bin 2>/dev/null || printf '')
   sup=$(argo_supervisor)
   cfver=$(argo_cf_version 2>/dev/null || printf '')
   keep="$ARGO_JOURNAL_KEEP"
   unit_ok=0; argo_unit_exists && unit_ok=1
+  cf_cert="${ARGO_CF_CERT:-$ARGO_ETC_BASE/cert.pem}"
+  if login_cert_meta "$cf_cert"; then
+    cf_cert_ok=1
+    cf_account="$LOGIN_CERT_ACCOUNT"; cf_zone="$LOGIN_CERT_ZONE"
+  fi
+  [ -f "$ARGO_LOGIN_FILE" ] && login_state=$(jget "$(cat "$ARGO_LOGIN_FILE" 2>/dev/null)" state)
+  [ -n "$login_state" ] || login_state="none"
+  if [ -n "$bin" ]; then
+    login_ok=1
+  else
+    login_reason="cloudflared 未安装（跑 install.sh）"
+  fi
+  if [ -z "$bin" ]; then
+    create_ok=0; create_reason="cloudflared 未安装（跑 install.sh）"
+  elif [ "$cf_cert_ok" != "1" ]; then
+    create_ok=0; create_reason="尚未网页授权：$cf_cert 不存在或无效（先 kctl.sh tunnel login）"
+  else
+    create_ok=1
+  fi
 
   # 真实判据，不撒谎：
   #   tunnel.start 需要 cloudflared 可执行 + 有可用的守护（systemd unit 已落 或 nohup 守护可用）
@@ -263,7 +335,7 @@ cmd_capabilities() {
   fi
 
   ARGO_OUT_DATA=$(cat <<JSON
-{"schema":$ARGO_SCHEMA,"project":"argo","version":$(jstr "$ARGO_VERSION"),"supervisor":$(jstr "$sup"),"cloudflared":{"installed":$(jbool "$( [ -n "$bin" ] && echo 1 || echo 0 )"),"path":$(jstr_or_null "$bin"),"version":$(jstr_or_null "$cfver")},"unit_installed":$(jbool "$unit_ok"),"commands":{"tunnel.start":{"supported":$(jbool "$start_ok"),"since":1,"modes":["quick","named"]$( [ -n "$reason" ] && printf ',"reason":%s' "$(jstr "$reason")" ),"named_ready":$(jbool "$named_ok"),"requires":["cloudflared","supervisor"],"origin":{"port":true,"proto":["http","https"],"host":true},"name":true,"default_name":"default","named_only_for_multi":true},"tunnel.stop":{"supported":$(jbool "$start_ok"),"since":1,"idempotent":true,"name":true},"tunnel.restart":{"supported":$(jbool "$start_ok"),"since":1,"name":true},"tunnel.domain":{"supported":$(jbool "$domain_sync_ok"),"since":1,"modes":["quick","named"],"name":true},"tunnel.sync":{"supported":$(jbool "$domain_sync_ok"),"since":1,"target":"pcc-subscription","idempotent":true,"chains":["subscription","attachments","links"],"per_link_results":true,"name":true},"tunnel.rollback":{"supported":$(jbool "$domain_sync_ok"),"since":1,"name":true},"tunnel.journal":{"supported":true,"since":1,"keep":$(jnum "$keep"),"name":true},"tunnel.origin":{"supported":true,"since":1,"proto":["http","https"],"host_default":"127.0.0.1","modes":["quick","named"]},"tunnel.attach":{"supported":$(jbool "$attach_ok")$( [ -n "$attach_reason" ] && printf ',"reason":%s' "$(jstr "$attach_reason")" ),"since":1,"requires":["kernel:kctl","capability:server.node.set-endpoint"],"projects":["xray","mihomo","sing-box"],"excluded":["hysteria2"],"kinds":["kernel-node","local-service"],"kernel_kctl":$(jstr_or_null "$kernel_kctl")},"tunnel.tunnels":{"supported":true,"since":2,"json":true,"fields":["name","mode","domain","state","origin","uptime_s","reconnects","stale","hosts"]},"tunnel.route":{"supported":true,"since":2,"models":["one-tunnel-many-hostnames","multi-process"],"default_model":"one-tunnel-many-hostnames","hostname_unique_per_tunnel":true,"paths":true,"name":true},"tunnel.route.static":{"supported":true,"since":2,"default":false,"modes":["http_status:404","http://127.0.0.1:<port>"],"requires":["--static-dir"]},"tunnel.links":{"supported":true,"since":2,"kinds":["kernel-node","local-service"],"path":$(jstr "$ARGO_LINKS_FILE"),"file":$(jstr "$ARGO_LINKS_FILE"),"name":true},"status":{"supported":true,"since":1,"name":true,"fields":["tunnels","links"]},"health":{"supported":true,"since":1,"interval_s":60,"all":true,"name":true}},"limits":{"quick_domain_changes":true,"probe_timeout_s":$(jnum "${ARGO_PROBE_TIMEOUT:-8}"),"multi_tunnel":true,"tunnel_name_max":32,"links_per_tunnel":64},"notes":["临时隧道域名每次重建都可能变化，必须靠 sync 回写","命名隧道域名稳定；命名隧道必须 --tunnel named","一条隧道可有多条 ingress（hostname→本地端口）；纯 token 的隧道 ingress 在 Cloudflare 侧（remote）","Argo 只承载内核的本地 HTTP/WS 入站；Reality/UDP（hysteria2、tuic）不能走 CDN","静态伪装页默认关闭：route add --static-dir 才启用"]}
+{"schema":$ARGO_SCHEMA,"project":"argo","version":$(jstr "$ARGO_VERSION"),"supervisor":$(jstr "$sup"),"cloudflared":{"installed":$(jbool "$( [ -n "$bin" ] && echo 1 || echo 0 )"),"path":$(jstr_or_null "$bin"),"version":$(jstr_or_null "$cfver")},"unit_installed":$(jbool "$unit_ok"),"commands":{"tunnel.start":{"supported":$(jbool "$start_ok"),"since":1,"modes":["quick","named"]$( [ -n "$reason" ] && printf ',"reason":%s' "$(jstr "$reason")" ),"named_ready":$(jbool "$named_ok"),"requires":["cloudflared","supervisor"],"origin":{"port":true,"proto":["http","https"],"host":true},"name":true,"default_name":"default","named_only_for_multi":true},"tunnel.stop":{"supported":$(jbool "$start_ok"),"since":1,"idempotent":true,"name":true},"tunnel.restart":{"supported":$(jbool "$start_ok"),"since":1,"name":true},"tunnel.domain":{"supported":$(jbool "$domain_sync_ok"),"since":1,"modes":["quick","named"],"name":true},"tunnel.sync":{"supported":$(jbool "$domain_sync_ok"),"since":1,"target":"pcc-subscription","idempotent":true,"chains":["subscription","attachments","links"],"per_link_results":true,"name":true},"tunnel.rollback":{"supported":$(jbool "$domain_sync_ok"),"since":1,"name":true},"tunnel.journal":{"supported":true,"since":1,"keep":$(jnum "$keep"),"name":true},"tunnel.origin":{"supported":true,"since":1,"proto":["http","https"],"host_default":"127.0.0.1","modes":["quick","named"]},"tunnel.login":{"supported":$(jbool "$login_ok")$( [ -n "$login_reason" ] && printf ',"reason":%s' "$(jstr "$login_reason")" ),"since":3,"default_timeout":$(jnum "${ARGO_LOGIN_DEFAULT_TIMEOUT:-300}"),"cert":$(jstr "$cf_cert"),"state_file":$(jstr "$ARGO_LOGIN_FILE"),"logged_in":$(jbool "$cf_cert_ok"),"state":$(jstr "$login_state"),"nonblocking":true,"requires":["cloudflared"]},"tunnel.create":{"supported":$(jbool "$create_ok")$( [ -n "$create_reason" ] && printf ',"reason":%s' "$(jstr "$create_reason")" ),"since":3,"requires":["cloudflared","cert.pem"],"cert":$(jstr "$cf_cert"),"account":$(jstr_or_null "$cf_account"),"zone":$(jstr_or_null "$cf_zone"),"idempotent":true,"routes_dns":true,"writes_local_config":true,"name":true,"hostname":true},"tunnel.attach":{"supported":$(jbool "$attach_ok")$( [ -n "$attach_reason" ] && printf ',"reason":%s' "$(jstr "$attach_reason")" ),"since":1,"requires":["kernel:kctl","capability:server.node.set-endpoint"],"projects":["xray","mihomo","sing-box"],"excluded":["hysteria2"],"kinds":["kernel-node","local-service"],"kernel_kctl":$(jstr_or_null "$kernel_kctl")},"tunnel.tunnels":{"supported":true,"since":2,"json":true,"fields":["name","mode","domain","state","origin","uptime_s","reconnects","stale","hosts"]},"tunnel.route":{"supported":true,"since":2,"models":["one-tunnel-many-hostnames","multi-process"],"default_model":"one-tunnel-many-hostnames","hostname_unique_per_tunnel":true,"paths":true,"name":true},"tunnel.route.static":{"supported":true,"since":2,"default":false,"modes":["http_status:404","http://127.0.0.1:<port>"],"requires":["--static-dir"]},"tunnel.links":{"supported":true,"since":2,"kinds":["kernel-node","local-service"],"path":$(jstr "$ARGO_LINKS_FILE"),"file":$(jstr "$ARGO_LINKS_FILE"),"name":true},"status":{"supported":true,"since":1,"name":true,"fields":["tunnels","links"]},"health":{"supported":true,"since":1,"interval_s":60,"all":true,"name":true}},"limits":{"quick_domain_changes":true,"probe_timeout_s":$(jnum "${ARGO_PROBE_TIMEOUT:-8}"),"multi_tunnel":true,"tunnel_name_max":32,"links_per_tunnel":64},"notes":["临时隧道域名每次重建都可能变化，必须靠 sync 回写","命名隧道域名稳定；命名隧道必须 --tunnel named","一条隧道可有多条 ingress（hostname→本地端口）；纯 token 的隧道 ingress 在 Cloudflare 侧（remote）","Argo 只承载内核的本地 HTTP/WS 入站；Reality/UDP（hysteria2、tuic）不能走 CDN","静态伪装页默认关闭：route add --static-dir 才启用"]}
 JSON
 )
   respond "OK" "argo capabilities"
@@ -443,6 +515,59 @@ cmd_links() {
 cmd_tunnel() {
   local sub="${1:-}"; shift || true
   case "$sub" in
+    login)
+      parse_login_flags "$@"
+      local lto="${CFLOGIN_TIMEOUT:-${ARGO_LOGIN_DEFAULT_TIMEOUT:-300}}"
+      argo_is_uint "$lto" || die_arg "--timeout 必须是正整数" "{\"value\":$(jstr "$lto")}"
+      [ "$lto" -ge 1 ] || die_arg "--timeout 必须 ≥ 1" "{\"value\":$(jnum "$lto")}"
+      login_cmd "$CFLOGIN_STATUS" "${CFLOGIN_CERT:-}" "$lto" "$CFLOGIN_FORCE"
+      local lrc=$?
+      ARGO_OUT_DATA=$(login_data_json)
+      respond "$LOGIN_CODE" "$LOGIN_MSG" "$lrc"
+      return "$lrc"
+      ;;
+    create)
+      parse_create_flags "$@"
+      [ -n "$ARGO_NAME" ] || die_arg "tunnel create 需要 --name <t>" '{"field":"name"}'
+      scope_for_name "$ARGO_NAME"
+      [ -n "$CREATE_HOSTNAME" ] || die_arg "tunnel create 需要 --hostname <h>" '{"field":"hostname"}'
+      domain_valid "$CREATE_HOSTNAME" || die_arg "--hostname 必须是合法域名（例如 app.example.com）" \
+        "{\"field\":\"hostname\",\"value\":$(jstr "$CREATE_HOSTNAME")}"
+      if [ -n "$CREATE_ORIGIN_PORT" ]; then
+        argo_valid_port "$CREATE_ORIGIN_PORT" || die_arg "--origin-port 必须是 1-65535 的整数" \
+          "{\"field\":\"origin_port\",\"value\":$(jstr "$CREATE_ORIGIN_PORT")}"
+      fi
+      if [ -n "$CREATE_ORIGIN_PROTO" ]; then
+        case "$CREATE_ORIGIN_PROTO" in
+          http|https) ;;
+          *) die_arg "--origin-proto 只支持 http|https" \
+               "{\"value\":$(jstr "$CREATE_ORIGIN_PROTO"),\"allowed\":[\"http\",\"https\"]}" ;;
+        esac
+      fi
+      if [ -n "$CREATE_ORIGIN_HOST" ]; then
+        case "$CREATE_ORIGIN_HOST" in
+          *[[:space:]]*) die_arg "--origin-host 不能含空白" \
+            "{\"value\":$(jstr "$CREATE_ORIGIN_HOST")}" ;;
+        esac
+      fi
+      argo_dirs || die_unsup "无法创建状态目录（权限不足）" "{\"state\":$(jstr "$ARGO_STATE")}"
+      argo_lock 20 || die_unsup "另一个操作正在进行（锁占用）" '{"lock":true}'
+      tunnel_create_local "$ARGO_TUNNEL_NAME" "$CREATE_HOSTNAME" "$CREATE_CERT" \
+        "$CREATE_ORIGIN_PORT" "$CREATE_ORIGIN_PROTO" "$CREATE_ORIGIN_HOST" "$CREATE_OVERWRITE_DNS"
+      local crc=$?
+      argo_unlock
+      local crsn crmsg
+      crsn=$(jget "$ARGO_OUT_DATA" reason)
+      crmsg=$(jget "$ARGO_OUT_DATA" message)
+      case "$crc" in
+        0) respond "OK" "named tunnel ready" 0 ;;
+        2) respond "${crsn:-INVALID_ARGUMENT}" "${crmsg:-参数错误}" 2 ;;
+        3) respond "UNSUPPORTED" "${crmsg:-cloudflared 未安装}" 3 ;;
+        6) respond "TIMEOUT" "${crmsg:-cloudflared 超时}" 6 ;;
+        *) respond "${crsn:-CREATE_FAILED}" "${crmsg:-tunnel create 失败}" 1 ;;
+      esac
+      return "$crc"
+      ;;
     start)
       parse_start_flags "$@" || return 2
       scope_for_name "${ARGO_NAME:-default}"

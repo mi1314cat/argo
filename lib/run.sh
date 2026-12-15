@@ -58,7 +58,10 @@ BIN="$(argo_cf_bin)" || {
 }
 
 args=(tunnel --no-autoupdate)
-export TUNNEL_ORIGIN_CERT="${TUNNEL_ORIGIN_CERT:-$ARGO_ETC/cert.pem}"
+# cert.pem 是**账号级**授权证书，所有隧道共用（放 /etc/argo/cert.pem，不在每条隧道
+# 自己的 etc 目录下）；named+credentials 运行时不依赖它，但管理命令/open 存储需要。
+# 默认隧道 ARGO_ETC 就是 ARGO_ETC_BASE，路径与旧版一致。
+export TUNNEL_ORIGIN_CERT="${TUNNEL_ORIGIN_CERT:-$ARGO_ETC_BASE/cert.pem}"
 
 # origin URL：IPv6 字面量要加方括号，否则 `http://::1:8080` 解析不了
 argo_valid_port "$ORIGIN_PORT" || { echo "argo-run: invalid ORIGIN_PORT '$ORIGIN_PORT'" >&2; exit 2; }

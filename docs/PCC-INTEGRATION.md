@@ -23,6 +23,9 @@
 | `kctl.sh capabilities --json` | `cmd_capabilities` | `commands.{tunnel.start,tunnel.stop,tunnel.restart,tunnel.domain,tunnel.sync,tunnel.origin,tunnel.attach,tunnel.rollback,tunnel.journal,status,health}` | 是 |
 | `kctl.sh status --json` | `cmd_status` | `running/unit_state/mode/domain/domain_age_s/stale/uptime_s/reconnects/last_error{code,message,ts}/next_retry_in/port/pid/sync{...}` | 是 |
 | `kctl.sh tunnel start [--tunnel quick\|named] [--token T\|--creds P] [--origin-port N] [--origin-proto http\|https] [--origin-host H] --json` | `cmd_tunnel start` | `mode/running/supervisor/domain/port/origin{port,proto,host,url}/domain_changed/synced` | 否（会重启隧道） |
+| （扩展）`kctl.sh tunnel login [--origincert P] [--timeout S] [--force] --json` | `cmd_tunnel login` → `login_cmd_start` | `state/url/cert/expires_in/timeout_s/pid/account/zone/reason/validated` | 是（waiting 复用同一授权；done 不重开） |
+| （扩展）`kctl.sh tunnel login --status --json` | `cmd_tunnel login` → `login_cmd_status` | 同上，`state ∈ waiting\|done\|failed\|expired\|none` | 是（只读+对账） |
+| （扩展）`kctl.sh tunnel create --name <t> --hostname <h> [--cert P] [--origin-port N] --json` | `tunnel_create_local` | `created/reused/name/tunnel_id/hostname/cert/creds/token_fallback/account/zone/origin/config/ingress/route` | 是（同名同 hostname 复用） |
 | （扩展）`kctl.sh tunnel attach --node N --project K [--port 443] --json` | `cmd_tunnel attach` → `tunnel_attach` | `attached/node/project/server/sni/port/reason/message/unsupported` | 是（重复 attach 覆盖登记） |
 | `kctl.sh tunnel stop --json` | `cmd_tunnel stop` | `running/unit_state/previous_pid` | **是** |
 | `kctl.sh tunnel restart --json` | `cmd_tunnel restart` | 同 start + `restarted:true` | 否 |
@@ -48,9 +51,10 @@
 |---|---|---|
 | 0 | 成功 | 正常渲染 |
 | 1 | 内部错（写盘失败、sync 回滚等） | 显示红色错误 + 建议看 journal |
-| 2 | 参数错（缺 token/非法端口/未 start 就 restart） | 表单校验提示，不要重试 |
+| 2 | 参数错（缺 token/非法端口/未 start 就 restart / 未网页授权就 create） | 表单校验提示，不要重试 |
 | 3 | 不支持（cloudflared 未装 / unit 未落 / 无守护可用） | 引导先跑 `install.sh --yes` |
-| 6 | 超时（quick 隧道在 N 秒内没拿到域名） | 显示"隧道在跑、域名未出"，允许再查 `domain` |
+| 4 | 未找到（`tunnel login --status` 还没有 login 记录） | 显示"尚未授权"，给"开始网页授权"按钮 |
+| 6 | 超时（quick 隧道在 N 秒内没拿到域名 / 网页授权超时 `expired`） | 显示"超时/未授权"，允许重新发起 |
 
 ## 3. `capabilities` 的真实判据
 
@@ -59,6 +63,12 @@
   "commands": {
     "tunnel.start":  {"supported": true, "since": 1, "modes": ["quick","named"],
                       "named_ready": true, "requires": ["cloudflared","supervisor"]},
+    "tunnel.login":  {"supported": true, "since": 3, "default_timeout": 300,
+                      "cert": "/etc/argo/cert.pem", "state_file": "/var/lib/argo/login.json",
+                      "logged_in": true, "state": "done", "nonblocking": true, "requires": ["cloudflared"]},
+    "tunnel.create": {"supported": true, "since": 3, "idempotent": true,
+                      "requires": ["cloudflared","cert.pem"], "routes_dns": true,
+                      "writes_local_config": true, "account": "…", "zone": "…"},
     "tunnel.domain": {"supported": true, "since": 1},
     "tunnel.sync":   {"supported": true, "since": 1, "target": "pcc-subscription", "idempotent": true,
                       "chains": ["subscription","attachments"]},
@@ -190,7 +200,8 @@ SYNC_HOOK=/opt/xray/kctl.sh share export --out /srv/sub
 
 | 模式 | 默认？ | 域名稳定 | 限制（官方） |
 |---|---|---|---|
-| `named`（token / creds） | **推荐** | 稳定 | 需先在 Cloudflare 侧建隧道并配 ingress |
+| `named`（token，手动配） | **推荐** | 稳定 | 需先在 Cloudflare 侧建隧道并配 ingress；本地 ingress 不生效（remote） |
+| `named`（网页授权 cert.pem → credentials） | **推荐** | 稳定 | 浏览器登录一次；`tunnel create` 建隧道 + DNS + 本地 ingress（local） |
 | `quick` | 应急 | 每次重建都变 | 无可用性保证；主机名每次变；约 200 并发后 429；不支持 SSE |
 
 argo 的默认动作：**不自动启动 quick**（装完是 `intent=stopped`，health 定时器不会拉起）。
@@ -468,3 +479,80 @@ PCC 只按退出码分支即可，不要自己拼 ingress 文件。
 - 单元：default `argo-tunnel.service`；命名 `argo-tunnel@<name>.service`（模板单元）；
 - `health` 默认仍只查 default；`health --all` 逐条（cron/PCC 定时均可）；
 - `ARGO_TUNNEL_NAME=<name>` 是子进程（`argo-run` / `supervise.sh`）唯一的作用域入口。
+
+## 11. Cloudflare 授权：API token 手动配 vs 网页登录（cert.pem）
+
+> 两种都是 named 隧道（域名固定）；区别是"谁在 Cloudflare 侧建隧道/配 ingress"。
+
+| | API token（手动配） | 网页登录（cert.pem） |
+|---|---|---|
+| 流程 | 用户在 Cloudflare 面板建隧道、配 ingress、复制 token | 浏览器打开 Argo 给的链接登录一次；Argo 用账号证书调 `cloudflared tunnel create` + `route dns` |
+| 凭据 | `/etc/argo/token.env`（0600） | `/etc/argo/cert.pem`（0600，账号级）+ 每条隧道 credentials JSON（0600） |
+| ingress | Cloudflare 侧（remote），本地 `ingress.yml` 不使用 | Argo 本地 `ingress.yml` + credentials（local） |
+| 适用 | 已在面板管理；只有 token | 想少手配、让 Argo 管本地路由；需要长期稳定域名 |
+
+### 11.1 `tunnel login`（非阻塞网页授权）
+
+```json
+{"ok":true,"code":"OK","message":"等待浏览器授权","data":{
+  "state":"waiting",
+  "url":"https://dash.cloudflare.com/argotunnel?aud=&callback=https%3A%2F%2Flogin.cloudflareaccess.org%2F…",
+  "cert":"/etc/argo/cert.pem",
+  "account":null,"zone":null,"reason":null,"message":null,
+  "started_at":"2026-12-15T10:00:00Z","expires_at":"2026-12-15T10:05:00Z",
+  "expires_in":299,"timeout_s":300,"pid":1234,"validated":false},
+  "meta":{"schema":1,"project":"argo"}}
+```
+
+- `--json` 在拿到授权链接后**立即**返回（`state=waiting`），后台 worker 继续等浏览器回调；
+- `--timeout` 默认 300s；`--force` 结束旧 worker 重新开；`--origincert` 默认 `/etc/argo/cert.pem`；
+- 轮询：`kctl.sh tunnel login --status --json`。状态机与退出码：
+
+| state | 含义 | `--status` 退出码 | 说明 |
+|---|---|---|---|
+| `waiting` | 等待浏览器登录 | 0 | 回执带 `url`/`expires_in`；重复 `login` 复用同一授权链接 |
+| `done` | 已授权并验证 | 0 | cert 存在、可解析、`cloudflared tunnel list` 通过；带 `account`/`zone`/`validated:true` |
+| `failed` | 失败 | 1（`UNSUPPORTED` 为 3，`INVALID_ARGUMENT` 为 2） | `reason` ∈ `CLOUDFLARED_FAILED`/`CERT_NOT_CREATED`/`CERT_INVALID`/`CERT_VALIDATE_FAILED`/`URL_TIMEOUT`/`WORKER_GONE`/`UNSUPPORTED` |
+| `expired` | 超时 | 6 | `reason=LOGIN_TIMEOUT`；没有写出 cert；状态写原因 |
+| `none` | 还没有记录 | 4 | 只有 `--status` 会出现 |
+
+- **不会假装成功**：只有 cert 存在、能解析出 `accountID/zoneID`、且 `cloudflared tunnel list` 成功才写 `done`；
+  任何一步失败都写 `failed`/`expired` + `reason`，PCC 按上表分支即可。
+- 状态文件 `/var/lib/argo/login.json`（0600）；日志 `/var/lib/argo/login.log`（0600）。
+  **不含 cert 内容、私钥、apiToken、tunnel token**；`account`/`zone` 是证书里的 ID，不是密钥。
+- 定时器/PCC 都不要反复调 `tunnel login` 发新链接：先查 `--status`，`waiting` 就直接展示已有 `url`。
+
+### 11.2 `tunnel create`（用本地授权建 named 隧道 + DNS + ingress）
+
+```json
+{"ok":true,"code":"OK","message":"named tunnel ready","data":{
+  "created":true,"reused":false,"name":"home","tunnel_id":"<uuid>",
+  "hostname":"tunnel.example.com","cert":"/etc/argo/cert.pem",
+  "creds":"/etc/argo/tunnels/home/<uuid>.json","token_fallback":false,
+  "account":"<account-id>","zone":"<zone-id>",
+  "origin":{"port":8080,"proto":"http","host":"127.0.0.1"},
+  "config":"/etc/argo/tunnels/home/argo.conf",
+  "ingress":"/etc/argo/tunnels/home/ingress.yml","route":true},
+  "meta":{"schema":1,"project":"argo"}}
+```
+
+- 幂等：同名隧道已存在就复用（`created:false,reused:true`），DNS 路由同目标重复调用也成功；
+  只有 `cloudflared tunnel create` 真的新建时 `created` 才为 true。
+- 写什么：`argo.conf`（`MODE=named` / `TUNNEL_ID` / `CREDS` / `DOMAIN` / `ORIGIN_*`）、
+  `<uuid>.json`（credentials，0600）、`ingress.yml`（hostname → origin）、`routes.list`；
+  并调用 `cloudflared tunnel route dns` 建 CNAME。
+- 建完后直接 `kctl.sh tunnel start --tunnel named --name <t>`：会复用已落盘的 credentials，
+  不需要再传 `--token`/`--creds`。
+- 失败 reason：`NOT_LOGGED_IN`/`CERT_INVALID`/`CREATE_FAILED`/`TUNNEL_LIST_FAILED`/
+  `DNS_ROUTE_FAILED`/`ROUTE_FAILED`/`NO_CREDENTIALS`/`UNSUPPORTED`；对应退出码按 §2 表。
+- 同名隧道在 Cloudflare 侧已存在但本地没有 credentials 时，会退回取 `cloudflared tunnel token`
+  并保存到 0600 的 `token.env`（回执 `token_fallback:true`）；此时 ingress 退回远端管理。
+- `--overwrite-dns` 仅在域名被别的记录占用时使用（默认不覆盖别人的 DNS）。
+
+### 11.3 安全注意（PCC 必须照做）
+
+- 不要把 `cert` 路径以外的东西渲染/回传：cert 内容、credentials JSON、token、apiToken 都不在回执里；
+  PCC 也不要读取 `/etc/argo/cert.pem` 或 credentials 文件。
+- 展示授权链接时提示"这是一次性授权链接，请本人在浏览器打开"；处理完后不要把它写进日志/聊天/工单。
+- `cert.pem`、credentials、`token.env` 都是 0600；如果怀疑泄露，到 Cloudflare 侧吊销该隧道并重新
+  `tunnel login` + `tunnel create`。

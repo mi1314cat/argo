@@ -1,0 +1,7 @@
+# 凭据与本地产物：绝不提交（cert.pem / credentials JSON / token.env / 日志）
+*.pem
+*.key
+.env
+.env.*
+token.env
+*.log

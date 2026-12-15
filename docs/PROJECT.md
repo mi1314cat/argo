@@ -75,31 +75,58 @@ argo 只贡献"域名"这一个字段，绝不自己造第二份节点配置。
 因此任何"面板里能做的事"，PCC 用同一条命令都能做；反之亦然。面板没有特权路径，
 也不允许直接读写 `/var/lib/argo/*`（这条在 `docs/MAINTAINER.md` 里是硬规矩）。
 
-## 3. 两种隧道，三个参数组合
+## 3. 两种隧道与三种授权方式
 
 | 方式 | 命令 | 域名 | 需要凭据 | 官方定位 |
 |---|---|---|---|---|
 | `quick` | `cloudflared tunnel --url http://127.0.0.1:PORT` | **每次重建都变**（`*.trycloudflare.com`） | 无 | 官方明说"仅测试/无可用性保证/200 并发 429" |
-| `named` + token | `cloudflared tunnel run`（`TUNNEL_TOKEN` 走环境变量） | 固定 | Cloudflare 面板复制的 token | 生产推荐 |
-| `named` + creds | `cloudflared tunnel --credentials-file X run <uuid>` | 固定 | `cloudflared login` 产出的 creds JSON | 等价，适合离线签发 |
+| `named` + 面板 token | `cloudflared tunnel run`（`TUNNEL_TOKEN` 走环境变量） | 固定 | Cloudflare 面板复制的 token | 生产推荐；ingress 在远端（remote） |
+| `named` + 网页授权 | `tunnel login` → `tunnel create` → `cloudflared --credentials-file X run <uuid>` | 固定 | 浏览器登录一次拿到 `/etc/argo/cert.pem`（账号级）+ 每条隧道 credentials JSON | 推荐；本地 ingress（local）由 Argo 管理 |
+| `named` + 手动 creds | `cloudflared tunnel --credentials-file X run <uuid>` | 固定 | 手工签发的 creds JSON | 等价，适合离线签发 |
 
 产品默认值：**推荐 named，quick 作为"没有域名时的应急档"**（PCC 侧 UI 必须把 quick 的限制
 写在明面上，见 `docs/PCC-INTEGRATION.md` §6）。
+
+### 3.1 Cloudflare 授权有两种（别混）
+
+- **API token（手动配）**：你自己在 Cloudflare 面板建隧道、配 ingress、复制 token 给 Argo。
+  Argo 用 `tunnel start --tunnel named --token T --domain D` 启动；token 只落 `/etc/argo/token.env`（0600），
+  不进 argv/日志。此时 ingress 在 Cloudflare 侧（remote），本地 `ingress.yml` **不会被使用**。
+- **网页登录（cert.pem）**：`kctl.sh tunnel login` 调 `cloudflared tunnel login`，给一个
+  `https://dash.cloudflare.com/argotunnel?...` 链接；浏览器登录一次后 cloudflared 写出**账号级**
+  证书 `/etc/argo/cert.pem`（0600）。注意当前 cloudflared 的 `tunnel login` 实际写 `~/.cloudflared/cert.pem`
+  且不认 `--origincert`；Argo 在后台 worker 里把 HOME 指到临时目录（0700），成功后把证书原子搬到
+  `/etc/argo/cert.pem` 并清理临时目录。之后 `kctl.sh tunnel create --name <n> --hostname <h>` 用这份证书
+  调 `cloudflared tunnel create`、`tunnel route dns`，并把该隧道自己的 credentials JSON（`<uuid>.json`，0600）、
+  `argo.conf`、`ingress.yml` 落在 `/etc/argo/tunnels/<name>/`；运行时用
+  `--credentials-file <uuid>.json`，**不是每次运行都依赖 cert.pem**。
+- 登录是人工动作，所以 `tunnel login --json` **非阻塞**：立即返回 `{url,state:"waiting",...}`，
+  后台 worker 等回调；`tunnel login --status --json` 查 `waiting|done|failed|expired`。
+  超时（默认 300s）→ `expired` + 退出码 6；失败/超时都写原因，绝不假装成功。
+- 状态文件 `/var/lib/argo/login.json`（0600）只有 URL/cert/account/zone/状态/时间，
+  **没有 cert 内容、私钥、apiToken、tunnel token**。
+
+安全注意：`cert.pem` 与 credentials JSON 都按密钥对待（0600，不进 Git/聊天/日志）；
+`/etc/argo` 与 `/var/lib/argo` 为 0750。授权 URL 含一次性回调参数，也按敏感链接对待。
 
 ## 4. 目录与落点
 
 ```
 /opt/argo/                     ← 代码（install.sh 铺）
 ├── kctl.sh                    ← 唯一机器接口
-├── lib/{common,json,state,domain,tunnel,kernel,supervise,run}.sh
+├── lib/{common,json,state,domain,tunnel,kernel,tunnels,links,login,supervise,run}.sh
 ├── bin/{cloudflared,argo-run} ← argo-run 是**唯一**构造 cloudflared 命令行的位置
 └── panel/menu.sh
 /etc/argo/argo.conf            ← 模式/端口/域名/同步钩子（0640）
 /etc/argo/token.env            ← TUNNEL_TOKEN（0600；从不进 argv、不进 unit 文件）
+/etc/argo/cert.pem             ← 网页授权生成的**账号级**证书（0600；所有隧道共用）
+/etc/argo/tunnels/<name>/      ← 命名隧道自己的 argo.conf / ingress.yml / <uuid>.json（credentials 0600）
 /var/lib/argo/
 ├── state.env                  ← running/域名/uptime/重连次数…（status 的事实来源）
 ├── journal.jsonl              ← 事件流（默认留 200 条；含 node_attach / sync_failed）
 ├── cloudflared.log            ← 进程输出（5MB 轮转）
+├── login.json                 ← 网页授权状态（0600；waiting|done|failed|expired）
+├── login.log                  ← cloudflared login 输出（0600；只含授权 URL 等）
 ├── attachments.list           ← 已挂到本隧道的节点（node/project/server/sni/port/synced_domain）
 ├── subscription/argo-domain.json(+.prev/时间戳备份)
 └── backoff.env                ← 指数退避游标
@@ -139,13 +166,16 @@ kctl.sh status --json                        # 含 origin{port,proto,host,url} /
 kctl.sh tunnel start [--tunnel quick|named] [--token T|--creds P] [--domain D] [--port N]
                      [--origin-port N] [--origin-proto http|https] [--origin-host 127.0.0.1]
                      [--timeout S] --json
+kctl.sh tunnel login [--origincert PATH] [--timeout S] [--force] --json
+kctl.sh tunnel login --status --json     # waiting|done|failed|expired
+kctl.sh tunnel create --name <t> --hostname <h> [--cert PATH] [--origin-port N] --json
 kctl.sh tunnel attach --node NODE --project xray|mihomo|sing-box|hysteria2 [--port 443] --json
 kctl.sh tunnel stop|restart|domain|sync|rollback --json
 kctl.sh journal [--limit N] --json
 kctl.sh health --json          # 供 argo-health.timer 调用
 ```
 
-退出码：`0` 成功 / `1` 内部错 / `2` 参数错 / `3` 不支持 / `6` 超时。
+退出码：`0` 成功 / `1` 内部错 / `2` 参数错 / `3` 不支持 / `4` 未找到（如无 login 记录）/ `6` 超时。
 
 ## 7. 非目标（明确不做）
 

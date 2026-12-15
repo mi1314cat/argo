@@ -154,6 +154,7 @@ tunnel_start() {
   local bin sup domain="" changed=0 rc=0 started_utc
   local oport="${ARGO_ORIGIN_PORT:-}" oproto="${ARGO_ORIGIN_PROTO:-}" ohost="${ARGO_ORIGIN_HOST:-}"
   local origin_port="" origin_proto="" origin_host="" origin_url="" sync_ok=0
+  local stored_creds="" stored_token=""
 
   bin=$(argo_cf_bin) || {
     last_error_set "UNSUPPORTED" "cloudflared not installed"
@@ -169,8 +170,18 @@ tunnel_start() {
   case "$mode" in
     quick) ;;
     named)
+      # 没在命令行给凭据时，复用本隧道已落盘的凭据（由 tunnel create 或之前 start 写入）；
+      # 这样 cert.pem 授权建好的 named 隧道可以直接 start，不必把 creds/token 再传一遍。
+      if [ -z "${ARGO_CREDS:-}" ]; then
+        stored_creds=$(conf_get CREDS "")
+        [ -n "$stored_creds" ] && ARGO_CREDS="$stored_creds"
+      fi
+      if [ -z "${ARGO_TOKEN:-}" ]; then
+        stored_token=$(token_load)
+        [ -n "$stored_token" ] && ARGO_TOKEN="$stored_token"
+      fi
       if [ -z "${ARGO_TOKEN:-}" ] && { [ -z "${ARGO_CREDS:-}" ] || [ ! -f "${ARGO_CREDS:-/nonexistent}" ]; }; then
-        ARGO_OUT_DATA="{\"field\":\"token|creds\",\"hint\":\"named 隧道需要 --token 或 --creds\"}"
+        ARGO_OUT_DATA="{\"field\":\"token|creds\",\"hint\":\"named 隧道需要 --token/--creds，或先 kctl.sh tunnel create --name <t> --hostname <h>\"}"
         return 2
       fi
       ;;

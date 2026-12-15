@@ -31,6 +31,13 @@ bash install.sh --yes
 ./kctl.sh tunnel start --tunnel quick --origin-port 8080 --json
 
 # 3) 命名隧道（域名稳定，长期使用推荐）
+#    方式 A：网页授权（推荐，浏览器点一次登录；cert.pem 落 /etc/argo/cert.pem）
+./kctl.sh tunnel login --json                 # 打开返回的 url 登录一次（非阻塞）
+./kctl.sh tunnel login --status --json        # waiting → done
+./kctl.sh tunnel create --name home --hostname tunnel.example.com --origin-port 8080 --json
+./kctl.sh tunnel start --tunnel named --name home --json
+
+#    方式 B：面板 API token（自己在 Cloudflare 面板建隧道/配 ingress）
 ./kctl.sh tunnel start --tunnel named --token "$CF_TUNNEL_TOKEN" --domain tunnel.example.com --json
 
 # 4) 查状态
@@ -49,7 +56,9 @@ bash install.sh --yes
 | `version --json` | 版本、路径、cloudflared 是否就绪、守护类型 |
 | `capabilities --json` | 能力表；`supported` 是真实判据，缺依赖时带 `reason` |
 | `status --json` | `running / domain / uptime_s / last_error / reconnects / stale / origin` |
-| `tunnel start [--name <t>] [--tunnel quick\|named] [--token T\|--creds P] [--domain D] [--origin-port N] [--origin-proto http\|https] --json` | 起隧道（`--name` 缺省 default）；`--origin-*` 指定被穿透的本地端口；非默认隧道必须 named |
+| `tunnel start [--name <t>] [--tunnel quick\|named] [--token T\|--creds P] [--domain D] [--origin-port N] [--origin-proto http\|https] --json` | 起隧道（`--name` 缺省 default）；`--origin-*` 指定被穿透的本地端口；非默认隧道必须 named；named 会复用已落盘的 token/credentials |
+| `tunnel login [--origincert PATH] [--timeout S] [--force] --json` | 网页授权（cert.pem）；立即返回 `{url,state:"waiting",...}`，后台等浏览器回调；`--status` 查 `waiting\|done\|failed\|expired` |
+| `tunnel create --name <t> --hostname <h> [--cert PATH] [--origin-port N] --json` | 用 cert.pem 建 named 隧道（`cloudflared tunnel create`）+ 路由 DNS + 写本地 ingress；同名已存在则复用 |
 | `tunnel stop / restart --json` | 停止 / 重启（stop 幂等） |
 | `tunnel domain --json` | 当前公网域名（临时隧道会变，因此必须可查） |
 | `tunnel sync [--name <t>] --json` | 把当前域名幂等回写到订阅快照与已挂载对象；**逐条**给 `links[].status/reason`；失败自动恢复上一份 |
@@ -63,7 +72,7 @@ bash install.sh --yes
 | `journal [--limit N] --json` | 最近事件（默认保留 200 条） |
 
 统一信封：`{"ok":true,"code":"OK","message":"…","data":{…},"meta":{"schema":1,"project":"argo"}}`
-退出码：`0` 成功 / `1` 内部错 / `2` 参数错 / `3` 不支持 / `6` 超时。
+退出码：`0` 成功 / `1` 内部错 / `2` 参数错 / `3` 不支持 / `4` 未找到 / `6` 超时。
 
 ## 保活
 
@@ -73,10 +82,33 @@ bash install.sh --yes
   同时做 HTTPS 探活，连续失败记 `last_error` 并按 60s→600s 指数退避重启。
 - **回滚**：`sync` 永远先写 `.prev` 快照，失败恢复；`status.stale` / `domain_age_s` 让"域名可能已失效"可见。
 
+## Cloudflare 授权有两种
+
+| 方式 | 谁在 Cloudflare 侧建隧道/配 ingress | Argo 怎么用 | 适合 |
+|---|---|---|---|
+| **API token**（手动配） | 你自己在面板建隧道、配 ingress、复制 token | `tunnel start --tunnel named --token T --domain D`；token 只落 `/etc/argo/token.env`（0600），ingress 是远端（remote），本地 `ingress.yml` 不生效 | 你已经在面板管理隧道；或只有 token 的机器 |
+| **网页登录**（cert.pem） | Argo 用账号证书调 `cloudflared tunnel create` / `route dns` | `tunnel login` 浏览器点一次 → 生成 `/etc/argo/cert.pem`（0600）→ `tunnel create` 写 credentials JSON + 本地 ingress，之后 `tunnel start --tunnel named --name <t>` 直接复用 | 想少手配、让 Argo 管本地 ingress；域名长期固定 |
+
+- 网页登录是**账号级一次性授权**：`cert.pem` 只在登录回调后由 cloudflared 写出，之后建多条
+  named 隧道共用它；当前 cloudflared 的 `login` 实际写 `~/.cloudflared/cert.pem`（不认 `--origincert`），
+  Argo 用临时 HOME 隔离登录进程，成功后搬到 `/etc/argo/cert.pem` 并清理临时目录；
+  `cloudflared tunnel create` 会再为每条隧道生成独立 credentials JSON（0600），
+  运行隧道时用的是 `--credentials-file <uuid>.json`，不是每次运行都读 cert.pem。
+- `tunnel login` 是**非阻塞**的：`--json` 先返回授权 URL（`state:"waiting"`），后台 worker 等回调；
+  `tunnel login --status --json` 轮询 `waiting|done|failed|expired`。超时（默认 300s）→ `expired` + 退出码 6；
+  失败/超时都**不会**谎报成功，状态文件写原因。
+- 状态文件 `/var/lib/argo/login.json`（0600），只记 URL / cert 路径 / account / zone / 时间 / 状态；
+  **不写 cert 内容、私钥、apiToken 或 tunnel token**。授权 URL 本身含一次性回调参数，按敏感链接对待。
+- cert 内容只在 cloudflared 进程内使用；Argo 只在需要时用 `base64 -d` 读 `ARGO TUNNEL TOKEN` 里的
+  `accountID` / `zoneID`（回执用），不输出 `apiToken`。
+- 安全注意：cert.pem 与 credentials JSON 都是 0600，`/etc/argo` 与 `/var/lib/argo` 是 0750；
+  不要把 cert/credentials 打进日志、聊天或 Git；泄露后到 Cloudflare 吊销隧道并重新登录。
+
 ## 安全设计
 
 - 隧道 token 只落在 `/etc/argo/token.env`（权限 0600），由 systemd 的 `EnvironmentFile` 读入环境变量
   `TUNNEL_TOKEN`：不进 argv、不进 unit 文件、不进日志；
+- 网页授权的 `cert.pem` 与 named 隧道的 credentials JSON 都是 0600；`login.json` 也是 0600；
 - 状态与快照在 `/var/lib/argo/`；卸载（`install.sh --uninstall`）会清理 unit 与 timer，不动 `/var/lib/argo` 里的历史。
 
 ## 布局
@@ -85,7 +117,7 @@ bash install.sh --yes
 kctl.sh                  # 唯一机器接口
 install.sh               # 安装/卸载（cloudflared + unit + timer）
 panel/menu.sh            # 终端面板（只调 kctl.sh）
-lib/                     # common/json/state/domain/tunnel/kernel/tunnels/links/supervise/run
+lib/                     # common/json/state/domain/tunnel/kernel/tunnels/links/login/supervise/run
 docs/PROJECT.md          # 项目边界与状态机
 docs/PCC-INTEGRATION.md  # 与外部系统的接口约定（含 manifest/probe 示例）
 docs/MAINTAINER.md       # 维护指引与已知坑
@@ -99,5 +131,6 @@ tests/                   # 离线自检（smoke / origin-attach / multi-tunnel�
 bash tests/smoke.sh          # 49 项：JSON 合法性、退出码、幂等、域名变更→sync、回滚、停止无残余
 bash tests/origin-attach.sh  # 62 项：origin 进 url、attach argv、不支持不调用、sync 逐节点回写、失败保 .prev
 bash tests/multi-tunnel.sh   # 120 项：多隧道列表、ingress 路由/静态页、links 两类挂载、逐条 sync、坏输入
+bash tests/cflogin.sh        # 91 项：网页授权状态机（waiting/done/failed/expired）+ cert 建 named + 幂等
 bash install.sh --yes --dry-run
 ```
