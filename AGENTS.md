@@ -13,7 +13,8 @@ bash kctl.sh <命令> --json      # 单行 JSON 信封：{ok,code,message,data,m
 **能力表不许撒谎**：`capabilities.data.commands[X].supported` 必须等于"现在真的能用"，做不到就报 false + reason。
 
 ## 怎么测
-- `bash tests/smoke.sh`（49 项：能力表/起隧道/域名/sync 幂等/残留）
+- `bash tests/smoke.sh`（70 项：能力表/起隧道/域名/sync 幂等/回滚/logs/残留）
+- `bash tests/panel-purity.sh`（62 项：面板只调 kctl + 假 kctl 驱动菜单不卡死）
 - `bash tests/install-fixes.sh`（51 项：安装/卸载/清理）
 - `bash tests/multi-tunnel.sh`（120 项：多隧道）
 - `bash tests/origin-attach.sh`（62 项：attach 校验）

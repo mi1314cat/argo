@@ -74,6 +74,10 @@ ARGO_ROUTES_FILE="$ARGO_STATE/routes.list"
 ARGO_INGRESS_FILE="$ARGO_ETC/ingress.yml"   # 由 routes.list 生成，argo-run 用 --config 读它
 
 ARGO_JOURNAL_KEEP="${ARGO_JOURNAL_KEEP:-200}"
+# 日志回看（kctl.sh logs）：默认 40 行、上限 200 行。
+# 上限的意义：面板/脚本一次别把 5MB 日志全拖进终端，PCC 也不会一次吃满内存。
+ARGO_LOG_DEFAULT_LINES="${ARGO_LOG_DEFAULT_LINES:-40}"
+ARGO_LOG_MAX_LINES="${ARGO_LOG_MAX_LINES:-200}"
 
 # ---- 运行时默认值（可被 argo.conf 覆盖） ----
 ARGO_DEF_PORT="8080"
@@ -93,7 +97,8 @@ export ARGO_PROJECT ARGO_SCHEMA ARGO_VERSION ARGO_PREFIX ARGO_ETC ARGO_STATE \
        ARGO_CONF ARGO_TOKEN_ENV ARGO_UNIT ARGO_HEALTH_SVC ARGO_HEALTH_TIMER ARGO_SYSTEMD_DIR \
        ARGO_STATE_FILE ARGO_BACKOFF_FILE ARGO_JOURNAL ARGO_CF_LOG ARGO_SUP_LOG \
        ARGO_PID_FILE ARGO_LOCK_FILE ARGO_SUB_DIR ARGO_SUB_FILE ARGO_SUB_PREV \
-       ARGO_ATTACH_FILE ARGO_JOURNAL_KEEP ARGO_KERNEL_TIMEOUT
+       ARGO_ATTACH_FILE ARGO_JOURNAL_KEEP ARGO_KERNEL_TIMEOUT \
+       ARGO_LOG_DEFAULT_LINES ARGO_LOG_MAX_LINES
 
 # ============================================================
 # 作用域：把"当前隧道"的所有路径一次性算好（kctl / run.sh / supervise.sh 共用）
@@ -259,7 +264,15 @@ token_clear() { rm -f "$ARGO_TOKEN_ENV" 2>/dev/null || true; }
 # ============================================================
 argo_cf_bin() {
   local b
-  for b in "${ARGO_CFD_BIN:-}" "$ARGO_PREFIX/bin/cloudflared" "$ARGO_STATE/cloudflared" \
+  # 显式 ARGO_CFD_BIN 是**权威覆盖**：指到不存在/不可执行的路径时直接报缺失，
+  # 不再偷偷回落到系统里的 cloudflared。否则「把二进制藏起来」的离线测试在
+  # 装了 cloudflared 的机器上会意外真起隧道（2026-12-15 RN 实锤），
+  # 而运维想强制禁用 cloudflared 时也会被回落绕过。
+  if [ -n "${ARGO_CFD_BIN:-}" ]; then
+    if [ -x "$ARGO_CFD_BIN" ]; then printf '%s' "$ARGO_CFD_BIN"; return 0; fi
+    return 1
+  fi
+  for b in "$ARGO_PREFIX/bin/cloudflared" "$ARGO_STATE/cloudflared" \
            /usr/local/bin/cloudflared /usr/bin/cloudflared; do
     [ -n "$b" ] || continue
     if [ -x "$b" ]; then printf '%s' "$b"; return 0; fi

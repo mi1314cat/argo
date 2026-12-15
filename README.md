@@ -44,6 +44,7 @@ bash install.sh --yes
 ./kctl.sh tunnel domain --json
 ./kctl.sh status --json
 ./kctl.sh journal --limit 20 --json
+./kctl.sh logs --lines 40 --json
 
 # 5) 终端面板（菜单式，内部只调 kctl.sh）
 ./panel/menu.sh
@@ -70,9 +71,31 @@ bash install.sh --yes
 | `status --json` | 除旧字段外，新增 `tunnels[]` 与 `links[]`（Web 端联动隧道/节点状态） |
 | `tunnel rollback --json` | 回到上一份可用域名/快照 |
 | `journal [--limit N] --json` | 最近事件（默认保留 200 条） |
+| `logs [--name <t>] [--lines N] --json` | 只读隧道日志（默认 40 行、上限 200）；返回 `{tunnel,path,lines[],count}`，没有日志时 `lines:[]` 不报错；不带 `--json` 时直接打印日志正文 |
 
 统一信封：`{"ok":true,"code":"OK","message":"…","data":{…},"meta":{"schema":1,"project":"argo"}}`
 退出码：`0` 成功 / `1` 内部错 / `2` 参数错 / `3` 不支持 / `4` 未找到 / `6` 超时。
+
+### 终端面板（`panel/menu.sh`）
+
+菜单只调 `kctl.sh --json`；**唯一例外**是第 7 项的安装/卸载，它直接调 `install.sh`
+（安装发生在 kctl 可用之前，见 `panel/menu.sh` 顶部说明）。
+
+```
+1) 快速上手 / 环境自检       —— version + capabilities + login --status + 隧道数量，给下一步建议
+2) 隧道列表（切换当前隧道）   —— tunnels list；切换后所有动作自动带 --name
+3) 新建隧道                  —— quick / named（网页登录 → 选/填 hostname → tunnel create）/ token / credentials
+4) 当前隧道                  —— 启动 / 停止 / 重启 / 同步 / 回滚 / 只看域名
+5) 挂载与路由                —— links list / route list·add·remove / attach kernel-node / attach local-service
+6) 健康与日志                —— health --all、health --name、journal、logs
+7) 安装 / 更新 / 卸载 Argo   —— install.sh --yes / --uninstall（保留状态历史，不执行 --purge）
+8) 诊断                      —— version + capabilities 逐条 supported/reason
+0) 退出
+```
+
+每屏顶部固定显示：运行状态、模式、当前隧道、域名+年龄/stale、守护/unit、重连次数、上次错误、挂载数。
+能力为 false 的项不出现按钮，只打印 capabilities 给的 `reason`；网页登录是非阻塞的
+（打印授权 URL → 回车刷新 `--status` → `q` 返回）。
 
 ## 保活
 
@@ -122,15 +145,16 @@ docs/PROJECT.md          # 项目边界与状态机
 docs/PCC-INTEGRATION.md  # 与外部系统的接口约定（含 manifest/probe 示例）
 docs/MAINTAINER.md       # 维护指引与已知坑
 # 多隧道设计与验收：handoff/design-2026-12-09/ARGO-MULTI-TUNNEL.md
-tests/                   # 离线自检（smoke / origin-attach / multi-tunnel）
+tests/                   # 离线自检（smoke / origin-attach / multi-tunnel / panel-purity …）
 ```
 
 ## 测试
 
 ```bash
-bash tests/smoke.sh          # 49 项：JSON 合法性、退出码、幂等、域名变更→sync、回滚、停止无残余
+bash tests/smoke.sh          # 70 项：JSON 合法性、退出码、幂等、域名变更→sync、回滚、logs、停止无残余
 bash tests/origin-attach.sh  # 62 项：origin 进 url、attach argv、不支持不调用、sync 逐节点回写、失败保 .prev
 bash tests/multi-tunnel.sh   # 120 项：多隧道列表、ingress 路由/静态页、links 两类挂载、逐条 sync、坏输入
 bash tests/cflogin.sh        # 91 项：网页授权状态机（waiting/done/failed/expired）+ cert 建 named + 幂等
+bash tests/panel-purity.sh   # 62 项：面板只调 kctl（静态）+ 假 kctl 驱动菜单（不卡死/带 --name/不放假按钮）
 bash install.sh --yes --dry-run
 ```

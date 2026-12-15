@@ -66,6 +66,8 @@ ATTACH_PATH=""
 ATTACH_SERVICE=""
 ATTACH_SERVICE_NAME=""
 JOURNAL_LIMIT=""
+# logs 命令参数（--lines N；默认/上限见 lib/common.sh）
+LOG_LINES=""
 # 隧道名（一个进程 = 一条隧道；不传就是 default，行为与旧版一致）
 ARGO_NAME=""
 # route 命令参数
@@ -120,6 +122,8 @@ kctl.sh —— Argo 隧道机器接口（schema 1）
   kctl.sh tunnel sync    [--name <t>] --json    # 逐条给 links[].status/reason
   kctl.sh tunnel rollback [--name <t>] --json
   kctl.sh journal [--limit N] [--name <t>] --json
+  kctl.sh logs [--name <t>] [--lines N] [--json]
+                        # 只读 cloudflared.log（默认 40 行，上限 200）
   kctl.sh health [--name <t> | --all] --json    # 供 argo-health.timer 调用
 
   # 多隧道 / 挂载关系 / ingress 路由
@@ -335,7 +339,7 @@ cmd_capabilities() {
   fi
 
   ARGO_OUT_DATA=$(cat <<JSON
-{"schema":$ARGO_SCHEMA,"project":"argo","version":$(jstr "$ARGO_VERSION"),"supervisor":$(jstr "$sup"),"cloudflared":{"installed":$(jbool "$( [ -n "$bin" ] && echo 1 || echo 0 )"),"path":$(jstr_or_null "$bin"),"version":$(jstr_or_null "$cfver")},"unit_installed":$(jbool "$unit_ok"),"commands":{"tunnel.start":{"supported":$(jbool "$start_ok"),"since":1,"modes":["quick","named"]$( [ -n "$reason" ] && printf ',"reason":%s' "$(jstr "$reason")" ),"named_ready":$(jbool "$named_ok"),"requires":["cloudflared","supervisor"],"origin":{"port":true,"proto":["http","https"],"host":true},"name":true,"default_name":"default","named_only_for_multi":true},"tunnel.stop":{"supported":$(jbool "$start_ok"),"since":1,"idempotent":true,"name":true},"tunnel.restart":{"supported":$(jbool "$start_ok"),"since":1,"name":true},"tunnel.domain":{"supported":$(jbool "$domain_sync_ok"),"since":1,"modes":["quick","named"],"name":true},"tunnel.sync":{"supported":$(jbool "$domain_sync_ok"),"since":1,"target":"pcc-subscription","idempotent":true,"chains":["subscription","attachments","links"],"per_link_results":true,"name":true},"tunnel.rollback":{"supported":$(jbool "$domain_sync_ok"),"since":1,"name":true},"tunnel.journal":{"supported":true,"since":1,"keep":$(jnum "$keep"),"name":true},"tunnel.origin":{"supported":true,"since":1,"proto":["http","https"],"host_default":"127.0.0.1","modes":["quick","named"]},"tunnel.login":{"supported":$(jbool "$login_ok")$( [ -n "$login_reason" ] && printf ',"reason":%s' "$(jstr "$login_reason")" ),"since":3,"default_timeout":$(jnum "${ARGO_LOGIN_DEFAULT_TIMEOUT:-300}"),"cert":$(jstr "$cf_cert"),"state_file":$(jstr "$ARGO_LOGIN_FILE"),"logged_in":$(jbool "$cf_cert_ok"),"state":$(jstr "$login_state"),"nonblocking":true,"requires":["cloudflared"]},"tunnel.create":{"supported":$(jbool "$create_ok")$( [ -n "$create_reason" ] && printf ',"reason":%s' "$(jstr "$create_reason")" ),"since":3,"requires":["cloudflared","cert.pem"],"cert":$(jstr "$cf_cert"),"account":$(jstr_or_null "$cf_account"),"zone":$(jstr_or_null "$cf_zone"),"idempotent":true,"routes_dns":true,"writes_local_config":true,"name":true,"hostname":true},"tunnel.attach":{"supported":$(jbool "$attach_ok")$( [ -n "$attach_reason" ] && printf ',"reason":%s' "$(jstr "$attach_reason")" ),"since":1,"requires":["kernel:kctl","capability:server.node.set-endpoint"],"projects":["xray","mihomo","sing-box"],"excluded":["hysteria2"],"kinds":["kernel-node","local-service"],"kernel_kctl":$(jstr_or_null "$kernel_kctl")},"tunnel.tunnels":{"supported":true,"since":2,"json":true,"fields":["name","mode","domain","state","origin","uptime_s","reconnects","stale","hosts"]},"tunnel.route":{"supported":true,"since":2,"models":["one-tunnel-many-hostnames","multi-process"],"default_model":"one-tunnel-many-hostnames","hostname_unique_per_tunnel":true,"paths":true,"name":true},"tunnel.route.static":{"supported":true,"since":2,"default":false,"modes":["http_status:404","http://127.0.0.1:<port>"],"requires":["--static-dir"]},"tunnel.links":{"supported":true,"since":2,"kinds":["kernel-node","local-service"],"path":$(jstr "$ARGO_LINKS_FILE"),"file":$(jstr "$ARGO_LINKS_FILE"),"name":true},"status":{"supported":true,"since":1,"name":true,"fields":["tunnels","links"]},"health":{"supported":true,"since":1,"interval_s":60,"all":true,"name":true}},"limits":{"quick_domain_changes":true,"probe_timeout_s":$(jnum "${ARGO_PROBE_TIMEOUT:-8}"),"multi_tunnel":true,"tunnel_name_max":32,"links_per_tunnel":64},"notes":["临时隧道域名每次重建都可能变化，必须靠 sync 回写","命名隧道域名稳定；命名隧道必须 --tunnel named","一条隧道可有多条 ingress（hostname→本地端口）；纯 token 的隧道 ingress 在 Cloudflare 侧（remote）","Argo 只承载内核的本地 HTTP/WS 入站；Reality/UDP（hysteria2、tuic）不能走 CDN","静态伪装页默认关闭：route add --static-dir 才启用"]}
+{"schema":$ARGO_SCHEMA,"project":"argo","version":$(jstr "$ARGO_VERSION"),"supervisor":$(jstr "$sup"),"cloudflared":{"installed":$(jbool "$( [ -n "$bin" ] && echo 1 || echo 0 )"),"path":$(jstr_or_null "$bin"),"version":$(jstr_or_null "$cfver")},"unit_installed":$(jbool "$unit_ok"),"commands":{"tunnel.start":{"supported":$(jbool "$start_ok"),"since":1,"modes":["quick","named"]$( [ -n "$reason" ] && printf ',"reason":%s' "$(jstr "$reason")" ),"named_ready":$(jbool "$named_ok"),"requires":["cloudflared","supervisor"],"origin":{"port":true,"proto":["http","https"],"host":true},"name":true,"default_name":"default","named_only_for_multi":true},"tunnel.stop":{"supported":$(jbool "$start_ok"),"since":1,"idempotent":true,"name":true},"tunnel.restart":{"supported":$(jbool "$start_ok"),"since":1,"name":true},"tunnel.domain":{"supported":$(jbool "$domain_sync_ok"),"since":1,"modes":["quick","named"],"name":true},"tunnel.sync":{"supported":$(jbool "$domain_sync_ok"),"since":1,"target":"pcc-subscription","idempotent":true,"chains":["subscription","attachments","links"],"per_link_results":true,"name":true},"tunnel.rollback":{"supported":$(jbool "$domain_sync_ok"),"since":1,"name":true},"tunnel.journal":{"supported":true,"since":1,"keep":$(jnum "$keep"),"name":true},"logs":{"supported":true,"since":3,"name":true,"read_only":true,"default_lines":$(jnum "$ARGO_LOG_DEFAULT_LINES"),"max_lines":$(jnum "$ARGO_LOG_MAX_LINES"),"file":"cloudflared.log","fields":["tunnel","path","lines","count"]},"tunnel.origin":{"supported":true,"since":1,"proto":["http","https"],"host_default":"127.0.0.1","modes":["quick","named"]},"tunnel.login":{"supported":$(jbool "$login_ok")$( [ -n "$login_reason" ] && printf ',"reason":%s' "$(jstr "$login_reason")" ),"since":3,"default_timeout":$(jnum "${ARGO_LOGIN_DEFAULT_TIMEOUT:-300}"),"cert":$(jstr "$cf_cert"),"state_file":$(jstr "$ARGO_LOGIN_FILE"),"logged_in":$(jbool "$cf_cert_ok"),"state":$(jstr "$login_state"),"nonblocking":true,"requires":["cloudflared"]},"tunnel.create":{"supported":$(jbool "$create_ok")$( [ -n "$create_reason" ] && printf ',"reason":%s' "$(jstr "$create_reason")" ),"since":3,"requires":["cloudflared","cert.pem"],"cert":$(jstr "$cf_cert"),"account":$(jstr_or_null "$cf_account"),"zone":$(jstr_or_null "$cf_zone"),"idempotent":true,"routes_dns":true,"writes_local_config":true,"name":true,"hostname":true},"tunnel.attach":{"supported":$(jbool "$attach_ok")$( [ -n "$attach_reason" ] && printf ',"reason":%s' "$(jstr "$attach_reason")" ),"since":1,"requires":["kernel:kctl","capability:server.node.set-endpoint"],"projects":["xray","mihomo","sing-box"],"excluded":["hysteria2"],"kinds":["kernel-node","local-service"],"kernel_kctl":$(jstr_or_null "$kernel_kctl")},"tunnel.tunnels":{"supported":true,"since":2,"json":true,"fields":["name","mode","domain","state","origin","uptime_s","reconnects","stale","hosts"]},"tunnel.route":{"supported":true,"since":2,"models":["one-tunnel-many-hostnames","multi-process"],"default_model":"one-tunnel-many-hostnames","hostname_unique_per_tunnel":true,"paths":true,"name":true},"tunnel.route.static":{"supported":true,"since":2,"default":false,"modes":["http_status:404","http://127.0.0.1:<port>"],"requires":["--static-dir"]},"tunnel.links":{"supported":true,"since":2,"kinds":["kernel-node","local-service"],"path":$(jstr "$ARGO_LINKS_FILE"),"file":$(jstr "$ARGO_LINKS_FILE"),"name":true},"status":{"supported":true,"since":1,"name":true,"fields":["tunnels","links"]},"health":{"supported":true,"since":1,"interval_s":60,"all":true,"name":true}},"limits":{"quick_domain_changes":true,"probe_timeout_s":$(jnum "${ARGO_PROBE_TIMEOUT:-8}"),"multi_tunnel":true,"tunnel_name_max":32,"links_per_tunnel":64},"notes":["临时隧道域名每次重建都可能变化，必须靠 sync 回写","命名隧道域名稳定；命名隧道必须 --tunnel named","一条隧道可有多条 ingress（hostname→本地端口）；纯 token 的隧道 ingress 在 Cloudflare 侧（remote）","Argo 只承载内核的本地 HTTP/WS 入站；Reality/UDP（hysteria2、tuic）不能走 CDN","静态伪装页默认关闭：route add --static-dir 才启用"]}
 JSON
 )
   respond "OK" "argo capabilities"
@@ -377,6 +381,51 @@ cmd_journal() {
   respond "OK" "argo journal"
 }
 
+# ------------------------------------------------------------
+# logs：只读隧道日志（面板/排障用；PCC 也可以用它做"最近日志"卡片）
+#   --json 永远是单行：{tunnel,path,lines:[…],count}
+#   文件不存在 / 尚未产生日志 → lines=[]、count=0，仍然 OK（不是错误）
+# ------------------------------------------------------------
+cmd_logs() {
+  local want="${LOG_LINES:-$ARGO_LOG_DEFAULT_LINES}" path="" body="" n=0 line
+  scope_for_name "${ARGO_NAME:-default}"
+  # 非 default 的隧道必须是"认识的"，否则拼错名字会静默返回空日志
+  if [ "$ARGO_TUNNEL_NAME" != "default" ]; then require_tunnel_known "$ARGO_TUNNEL_NAME"; fi
+  argo_is_uint "$want" || die_arg "--lines 必须是正整数" "{\"value\":$(jstr "$want")}"
+  [ "$want" -gt "$ARGO_LOG_MAX_LINES" ] && want="$ARGO_LOG_MAX_LINES"
+
+  # 第二道闸：真实路径必须仍在状态目录内（防符号链接把日志指到 /etc/shadow 之类）
+  if path=$(logs_path_safe "$ARGO_CF_LOG"); then :; else
+    ARGO_OUT_DATA=$(printf '{"tunnel":%s,"path":%s,"lines":[],"count":0,"reason":"LOG_OUTSIDE_STATE_DIR"}' \
+      "$(jstr "$ARGO_TUNNEL_NAME")" "$(jstr "$ARGO_CF_LOG")")
+    respond "LOG_OUTSIDE_STATE_DIR" "日志路径不在状态目录内，拒绝读取" 1
+    return 1
+  fi
+
+  if [ -r "$path" ]; then
+    while IFS= read -r line; do
+      body="${body:+$body,}$(jstr "$line")"
+      n=$((n + 1))
+    done < <(logs_tail "$path" "$want")
+  fi
+  argo_is_uint "$n" || n=0
+
+  if [ "$JSON_MODE" = "1" ]; then
+    ARGO_OUT_DATA=$(printf '{"tunnel":%s,"path":%s,"lines":[%s],"count":%s}' \
+      "$(jstr "$ARGO_TUNNEL_NAME")" "$(jstr "$path")" "$body" "$(jnum "$n")")
+    respond "OK" "argo logs"
+    return 0
+  fi
+
+  # 人类模式：直接给日志正文（诊断提示走 stderr，stdout 保持可管道）
+  if [ "$n" = "0" ]; then
+    printf 'argo: %s 暂时没有日志（可能从未启动）\n' "$path" >&2
+    return 0
+  fi
+  printf '— %s（末尾 %s 行）\n' "$path" "$n" >&2
+  logs_tail "$path" "$want"
+  return 0
+}
 # ------------------------------------------------------------
 # tunnels list
 # ------------------------------------------------------------
@@ -819,6 +868,16 @@ case "$cmd" in
       esac
     done
     cmd_journal ;;
+  logs)
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --lines) LOG_LINES="${2:-}"; shift 2 ;;
+        --name)  ARGO_NAME="${2:-}"; shift 2 ;;
+        --json)  JSON_MODE=1; shift ;;
+        *) die_arg "未知参数: $1" "{\"arg\":$(jstr "$1")}"; exit 2 ;;
+      esac
+    done
+    cmd_logs ;;
   tunnel)  cmd_tunnel "$@" ;;
   tunnels) cmd_tunnels "$@" ;;
   route)   cmd_route "$@" ;;

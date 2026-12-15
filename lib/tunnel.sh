@@ -468,6 +468,39 @@ tunnel_status() {
 }
 
 # ------------------------------------------------------------
+# logs：只读隧道日志（cloudflared.log）
+#   kctl.sh logs [--name <t>] [--lines N] [--json]
+#
+# 三条规矩（与 docs/MAINTAINER.md 一致）：
+#   1. **只读**：本函数不写任何文件、不落状态、不改 journal；
+#   2. **限定在状态目录内**：解析符号链接后必须仍在 $ARGO_STATE_BASE 之下，
+#      否则拒绝（--name 已由 tunnel_name_valid 挡住 ../，这里是第二道闸）；
+#   3. **文件不存在不是错误**：返回空行集（面板据此说"还没有日志"）。
+# ------------------------------------------------------------
+# logs_path_safe <候选路径> → stdout 真实路径；不在状态目录内则返回 1
+logs_path_safe() {
+  local p="${1:-}" base real
+  [ -n "$p" ] || return 1
+  base="${ARGO_STATE_BASE:-/var/lib/argo}"
+  while [ "${base%/}" != "$base" ]; do base="${base%/}"; done
+  # readlink -f 会解析符号链接；文件不存在时它仍会解析"存在的父目录部分"
+  real=$(readlink -f -- "$p" 2>/dev/null || printf '%s' "$p")
+  [ -n "$real" ] || return 1
+  case "$real" in
+    "$base"/*) printf '%s' "$real"; return 0 ;;
+  esac
+  return 1
+}
+
+# logs_tail <file> <n> → 末尾 n 行（文件不存在/不可读时输出空、返回 0）
+logs_tail() {
+  local f="${1:-}" n="${2:-}"
+  argo_is_uint "$n" || n="$ARGO_LOG_DEFAULT_LINES"
+  [ -r "$f" ] || return 0
+  tail -n "$n" -- "$f" 2>/dev/null || true
+}
+
+# ------------------------------------------------------------
 # domain
 # ------------------------------------------------------------
 tunnel_domain() {

@@ -20,7 +20,7 @@
 | 契约要求（§2） | 本仓库实现 | 关键 data 字段 | 幂等 |
 |---|---|---|---|
 | `kctl.sh version --json` | `cmd_version` | `name/version/schema/supervisor/cloudflared{installed,path,version}` | 是 |
-| `kctl.sh capabilities --json` | `cmd_capabilities` | `commands.{tunnel.start,tunnel.stop,tunnel.restart,tunnel.domain,tunnel.sync,tunnel.origin,tunnel.attach,tunnel.rollback,tunnel.journal,status,health}` | 是 |
+| `kctl.sh capabilities --json` | `cmd_capabilities` | `commands.{tunnel.start,tunnel.stop,tunnel.restart,tunnel.domain,tunnel.sync,tunnel.origin,tunnel.attach,tunnel.rollback,tunnel.journal,logs,status,health}` | 是 |
 | `kctl.sh status --json` | `cmd_status` | `running/unit_state/mode/domain/domain_age_s/stale/uptime_s/reconnects/last_error{code,message,ts}/next_retry_in/port/pid/sync{...}` | 是 |
 | `kctl.sh tunnel start [--tunnel quick\|named] [--token T\|--creds P] [--origin-port N] [--origin-proto http\|https] [--origin-host H] --json` | `cmd_tunnel start` | `mode/running/supervisor/domain/port/origin{port,proto,host,url}/domain_changed/synced` | 否（会重启隧道） |
 | （扩展）`kctl.sh tunnel login [--origincert P] [--timeout S] [--force] --json` | `cmd_tunnel login` → `login_cmd_start` | `state/url/cert/expires_in/timeout_s/pid/account/zone/reason/validated` | 是（waiting 复用同一授权；done 不重开） |
@@ -38,6 +38,7 @@
 | （扩展）`route add\|list\|remove --name <t> …` | `cmd_route` | `routes[{host,path,origin_port,origin:{proto,host,url},service,static,static_dir}]`、`config`、`ingress_managed` | add/remove 幂等 |
 | （扩展）`links list --json` | `cmd_links` | `count/links[{kind,ref,tunnel,host,path,origin_port,origin,synced_domain,domain}]` | 是 |
 | （扩展）`tunnel attach --kind local-service …` | `cmd_tunnel attach` | `attached/kind/ref/tunnel/host/path/origin/route_added` | 是（同 ref 覆盖） |
+| （扩展）`logs [--name <t>] [--lines N] --json` | `cmd_logs` → `logs_tail/logs_path_safe` | `tunnel/path/lines[]/count`（只读 `cloudflared.log`，默认 40 行、上限 200；无日志时 `lines:[]` 且仍 `ok:true`） | 是（只读） |
 
 统一信封：
 

@@ -92,9 +92,16 @@ kernel_kctl_remember() {
 # 显式环境变量永远优先（PCC 派发/测试用）。
 kernel_env_hydrate() {
   local p var val
+  # ARGO_KERNEL_DIR 是"显式目录"：一旦给了就不再用 state 里记过的逐项目路径，
+  # 否则 ARGO_KERNEL_KCTL_<P> 会被 state 冒充成"显式环境变量"，
+  # 在 find 里压过 ARGO_KERNEL_DIR（RN 真机实测：测试指向 fake 目录，
+  # 却被安装时记下的 /root/catmi/xray 抢走）。
   if [ -z "${ARGO_KERNEL_DIR:-}" ]; then
     val=$(conf_get KERNEL_DIR "")
     [ -n "$val" ] && export ARGO_KERNEL_DIR="$val"
+  fi
+  if [ -n "${ARGO_KERNEL_DIR:-}" ]; then
+    return 0
   fi
   for p in xray mihomo sing-box hysteria2; do
     var="ARGO_KERNEL_KCTL_$(kernel_env_suffix "$p")"

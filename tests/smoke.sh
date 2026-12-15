@@ -69,9 +69,11 @@ echo "== 1 version / capabilities（如实判据）=="
 j=$(KC version --json); json_ok "version" "$j"
 check "version.project=argo" "printf '%s' \"\$j\" | grep -q '\"project\":\"argo\"'"
 j=$(KC capabilities --json); json_ok "capabilities" "$j"
-for k in tunnel.start tunnel.domain tunnel.sync tunnel.journal status; do
+for k in tunnel.start tunnel.domain tunnel.sync tunnel.journal logs status; do
   check "capabilities 含 $k" "printf '%s' \"\$j\" | grep -q '\"$k\":'"
 done
+check "logs 能力如实声明 supported=true + 行数上限" \
+  "printf '%s' \"\$j\" | grep -q '\"logs\":{\"supported\":true' && printf '%s' \"\$j\" | grep -q '\"max_lines\":200'"
 check "start.supported=true（假二进制可执行 + nohup 守护）" "printf '%s' \"\$j\" | grep -q '\"tunnel.start\":{\"supported\":true'"
 j2=$(ARGO_CFD_BIN=/nonexistent KC capabilities --json)
 check "无 cloudflared 时 start.supported=false 且给 reason" \
@@ -136,7 +138,39 @@ check "没有残留 cloudflared 进程" "! pgrep -f 'cloudflared .*$ARGO_STATE_D
 j=$(KC status --json)
 check "stop 后 running=false" "printf '%s' \"\$j\" | grep -q '\"running\":false'"
 
-echo "== 8 无快照时 rollback 是"拒绝"而不是"破坏" =="
+echo "== 8 logs（只读 / 限行 / 限在 state 目录内）=="
+j=$(KC logs --json); json_ok "logs" "$j"
+for f in tunnel path lines count; do
+  check "logs 含 $f" "printf '%s' \"\$j\" | grep -q '\"$f\":'"
+done
+check "logs.path 落在隔离的 state 目录里" "printf '%s' \"\$j\" | grep -qF \"\\\"path\\\":\\\"\$ARGO_STATE_DIR\""
+check "logs 能读到隧道日志内容" "printf '%s' \"\$j\" | grep -q 'trycloudflare'"
+check "默认返回行数 ≤ 40" "[ \"\$(printf '%s' \"\$j\" | grep -o '\"count\":[0-9]*' | head -n1 | cut -d: -f2)\" -le 40 ]"
+j1=$(KC logs --lines 1 --json)
+check "--lines 1 只回 1 行" "printf '%s' \"\$j1\" | grep -q '\"count\":1'"
+j200=$(KC logs --lines 999 --json)
+check "--lines 超上限被截到 200" \
+  "[ \"\$(printf '%s' \"\$j200\" | grep -o '\"count\":[0-9]*' | head -n1 | cut -d: -f2)\" -le 200 ]"
+KC logs --lines abc --json >/dev/null 2>&1; rc=$?; chkrc "--lines 非数字 → 退出码 2" "$rc" 2
+KC logs --name nosuch-tunnel --json >/dev/null 2>&1; rc=$?; chkrc "logs 未知隧道 → 退出码 2" "$rc" 2
+jfresh=$(ARGO_STATE_DIR="$TMP/fresh-logs" ARGO_ETC_DIR="$TMP/fresh-logs-etc" KC logs --json); rc=$?
+chkrc "从来没有日志 → 仍是成功（0）" "$rc" 0
+check "从来没有日志 → lines=[] 且 count=0" \
+  "printf '%s' \"\$jfresh\" | grep -q '\"lines\":\\[\\]' && printf '%s' \"\$jfresh\" | grep -q '\"count\":0'"
+# 人类模式（不带 --json）：stdout 只给日志正文，提示走 stderr
+human_out=$(KC logs --lines 2 2>/dev/null)
+check "人类模式输出日志正文（2 行）" "[ \"\$(printf '%s\n' \"\$human_out\" | wc -l)\" -eq 2 ]"
+check "人类模式不含 JSON 信封" "! printf '%s' \"\$human_out\" | grep -q '\"ok\":'"
+# 安全边界：日志被软链到状态目录之外时，必须拒绝读（不是"跟着软链读 /etc/*"）
+mkdir -p "$TMP/escape" "$TMP/escape-etc"
+ln -sf /etc/hostname "$TMP/escape/cloudflared.log"
+j=$(ARGO_STATE_DIR="$TMP/escape" ARGO_ETC_DIR="$TMP/escape-etc" KC logs --json); rc=$?
+chkrc "日志软链到状态目录外 → 退出码 1" "$rc" 1
+check "拒绝读取且给出 LOG_OUTSIDE_STATE_DIR" "printf '%s' \"\$j\" | grep -q 'LOG_OUTSIDE_STATE_DIR'"
+check "没有把 /etc/hostname 的内容吐出来" "! printf '%s' \"\$j\" | grep -q \"\$(head -n1 /etc/hostname)\""
+rm -rf "$TMP/escape" "$TMP/escape-etc"
+
+echo "== 9 无快照时 rollback 是"拒绝"而不是"破坏" =="
 j=$(ARGO_STATE_DIR="$TMP/fresh" ARGO_ETC_DIR="$TMP/fresh-etc" KC tunnel rollback --json); rc=$?
 chkrc "无快照 rollback → 退出码 1" "$rc" 1
 check "回滚被拒且给出 NO_SNAPSHOT" "printf '%s' \"\$j\" | grep -q 'NO_SNAPSHOT'"

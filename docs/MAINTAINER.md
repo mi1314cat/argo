@@ -19,11 +19,14 @@
 | `panel/menu.sh` | 终端面板（只调 kctl） | 低 |
 | `tests/smoke.sh` | 离线自检（假 cloudflared，不联网、不 root） | —— |
 | `tests/origin-attach.sh` | 离线自检（假 cloudflared + 假内核 kctl，验 origin/attach/sync 回写） | —— |
+| `tests/panel-purity.sh` | 面板只调 kctl 的静态断言 + 假 kctl 驱动菜单（不卡死/带 --name/不放假按钮） | —— |
 
 ## 2. 四条不能破的规矩
 
 1. **面板不许直接读写状态文件**：`panel/menu.sh` 里只能出现 `"$KCTL" … --json`。
    一旦面板自己 `cat /var/lib/argo/state.env`，两个入口就开始漂移了。
+   要看隧道日志就调 `kctl.sh logs --name <t> --lines N --json`（本命令只读 `cloudflared.log`，
+   且解析后必须仍在状态目录内），**不许**在面板里 `tail`/`grep` 状态目录。
 2. **token 不许进 argv、不许进 unit 文件、不许进 journal**：只落 `/etc/argo/token.env`（0600），
    由 `EnvironmentFile` / `run.sh` 读进环境变量 `TUNNEL_TOKEN`。
    （历史 `token_panel.sh` 把 token 写进 `ExecStart=`，`systemctl cat` 就能看到，别重犯。）
@@ -105,6 +108,10 @@
 | 回退没更新 attachments | 下次 sync 以为该节点已是新域名而跳过，永久不一致 | 回退成功后必须 `attach_mark_synced`（这里踩过） |
 | 先写快照再回写节点 | 节点失败时订阅已推进，客户端拿到坏域名 | 顺序固定：节点 → 快照 → hook；失败时快照停在上一个域名 |
 | attach 当成"直接改内核配置" | 两个真源、内核重载后被覆盖 | 只调契约命令；失败如实 `UNSUPPORTED(3)`，附件表只记请求 |
+| 面板每屏卡 1s+ | 一屏十几个 `jget` 全走 jq，慢机器/虚拟化上 jq 每次 ~100ms | 面板覆盖成纯 bash 的 `jget/sub_obj`（无 fork），实测整轮菜单 13s→9s（WSL）、真机几百 ms；**别在面板里循环 `$(...)`** |
+| 面板先查 `tunnel.create` 再登录 | 没 cert 时 create 恒为 false，永远进不去登录流程 | 先查 `tunnel.login` → 走完登录 → **重新取一次** capabilities 再查 `tunnel.create` |
+| 每进一次菜单就新开网页授权 | 旧 worker 被覆盖，用户手上的链接失效 | 面板先 `tunnel login --status`：done 直接用、waiting 复用 URL，只有 none/failed/expired 才新建 |
+| quick 默认端口写死 8080 | 实际回源常是 18080，quick 指向没人监听的端口 | 面板默认取 `status.origin.port`（没有才回 8080），并在屏上标明"当前回源端口" |
 
 ## 5. 测试
 
@@ -112,6 +119,9 @@
 # 离线（不需要 root、不需要 cloudflared、不联网）
 bash tests/smoke.sh
 bash tests/origin-attach.sh      # origin 参数 + attach 契约 + sync 逐节点回写 + 失败保 .prev
+bash tests/multi-tunnel.sh       # 多隧道 + ingress 路由 + links
+bash tests/cflogin.sh            # 网页授权状态机 + cert 建 named
+bash tests/panel-purity.sh       # 面板只调 kctl（静态）+ 假 kctl 驱动菜单（不卡死/不放假按钮）
 
 # 语法/静态检查
 for f in kctl.sh install.sh panel/menu.sh lib/*.sh tests/*.sh; do bash -n "$f"; done

@@ -172,10 +172,16 @@ kctl.sh tunnel create --name <t> --hostname <h> [--cert PATH] [--origin-port N] 
 kctl.sh tunnel attach --node NODE --project xray|mihomo|sing-box|hysteria2 [--port 443] --json
 kctl.sh tunnel stop|restart|domain|sync|rollback --json
 kctl.sh journal [--limit N] --json
+kctl.sh logs [--name <t>] [--lines N] --json   # 只读 cloudflared.log：默认 40 行、上限 200
 kctl.sh health --json          # 供 argo-health.timer 调用
 ```
 
 退出码：`0` 成功 / `1` 内部错 / `2` 参数错 / `3` 不支持 / `4` 未找到（如无 login 记录）/ `6` 超时。
+
+终端面板 `panel/menu.sh` 的菜单树：1 环境自检 / 2 隧道列表与切换 / 3 新建（quick·named·token·credentials）/
+4 当前隧道起停·同步·回滚 / 5 挂载与路由 / 6 健康与日志 / 7 安装·更新·卸载 / 8 诊断 / 0 退出。
+面板每屏只调 `kctl.sh --json`；唯一例外是安装/卸载直接调 `install.sh`（安装发生在 kctl 可用之前）。
+要日志就调 `kctl.sh logs`，面板**不直读**状态目录里的日志文件。
 
 ## 7. 非目标（明确不做）
 
