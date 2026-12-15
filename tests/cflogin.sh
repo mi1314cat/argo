@@ -203,6 +203,10 @@ wait_state() { # wait_state <state> <state_dir> <etc_dir> [max_loops]
 echo "== 0 环境隔离 =="
 check "假 cloudflared 可执行" "[ -x '$ARGO_CFD_BIN' ]"
 check "初始没有 cert.pem" "[ ! -e '$ARGO_ETC_DIR/cert.pem' ]"
+# systemd/PCC 子进程可能没有 HOME；login 不能用 ${HOME} 直接展开（set -u 会炸）
+out=$(env -u HOME bash "$REPO_DIR/kctl.sh" tunnel login --status --json 2>&1); rc=$?
+check "没有 HOME 时 --status 不报 unbound" "! printf '%s' \"\$out\" | grep -q 'unbound variable'"
+check "没有 HOME 时 --status 仍返回 JSON/退出码 4" "[ \"\$rc\" = 4 ] && printf '%s' \"\$out\" | grep -q '\"state\":\"none\"'"
 
 echo "== 1 capabilities：登录前 =="
 j=$(KC capabilities --json); json_ok "capabilities" "$j"

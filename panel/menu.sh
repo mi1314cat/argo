@@ -533,7 +533,7 @@ new_quick() {
   printf '\n%s临时隧道 quick%s：免登录；每次重建域名都会变（只适合验证，不适合长期）。\n' "$C_Y" "$C_RESET"
   printf '  注：quick 只有一条（default），没有 hostname 可挂，因此固定用 default。\n'
   printf '  当前回源端口：%s（来自 status.origin.port；没有配置时才是历史默认 8080）\n' "$cur_port"
-  port=$(ask "本地端口（被穿透的内核入站端口）" "$cur_port")
+  port=$(ask "本机回源端口（cloudflared 连接它，不对外监听）" "$cur_port")
   case "$port" in ''|*[!0-9]*) printf '%s端口必须是数字%s\n' "$C_R" "$C_RESET"; pause; return 1 ;; esac
   printf '启动中（最多 60s 拿域名）…\n'
   j=$(kc tunnel start --name default --tunnel quick --port "$port" --timeout 60)
@@ -649,7 +649,7 @@ new_named_cert() {
   if name_taken "$name"; then
     printf '%s隧道名 %s 已存在；换一个名字再建%s\n' "$C_R" "$name" "$C_RESET"; pause; return 1
   fi
-  port=$(ask "本地端口（被穿透的内核入站端口）" "8080")
+  port=$(ask "本机回源端口（cloudflared 连接它，不对外监听）" "8080")
   case "$port" in ''|*[!0-9]*) printf '%s端口必须是数字%s\n' "$C_R" "$C_RESET"; pause; return 1 ;; esac
   proto=$(ask "入口协议 http/https" "http")
 
@@ -672,7 +672,7 @@ new_named_token() {
   printf 'Token（Zero Trust → Tunnels → 复制；输入不回显）: '
   read -r -s token || true; printf '\n'
   [ -n "$token" ] || { printf '%sToken 不能为空%s\n' "$C_R" "$C_RESET"; pause; return 1; }
-  port=$(ask "本地端口（被穿透的内核入站端口）" "8080")
+  port=$(ask "本机回源端口（cloudflared 连接它，不对外监听）" "8080")
   case "$port" in ''|*[!0-9]*) printf '%s端口必须是数字%s\n' "$C_R" "$C_RESET"; pause; return 1 ;; esac
   j=$(kc tunnel start --name "$name" --tunnel named --token "$token" --domain "$domain" --port "$port" --timeout 45)
   show_result "$j" "启动命名隧道 $name"
@@ -691,7 +691,7 @@ new_named_creds() {
   [ -n "$domain" ] || { printf '%s域名不能为空%s\n' "$C_R" "$C_RESET"; pause; return 1; }
   creds=$(ask "credentials JSON 路径（含 .json）")
   [ -n "$creds" ] || { printf '%s路径不能为空%s\n' "$C_R" "$C_RESET"; pause; return 1; }
-  port=$(ask "本地端口（被穿透的内核入站端口）" "8080")
+  port=$(ask "本机回源端口（cloudflared 连接它，不对外监听）" "8080")
   case "$port" in ''|*[!0-9]*) printf '%s端口必须是数字%s\n' "$C_R" "$C_RESET"; pause; return 1 ;; esac
   j=$(kc tunnel start --name "$name" --tunnel named --creds "$creds" --domain "$domain" --port "$port" --timeout 45)
   show_result "$j" "启动命名隧道 $name"
@@ -755,7 +755,7 @@ start_current() {
   [ "$CUR" != "default" ] && mode="named"
   port=$(jget_num "$st" port); [ "$port" = "0" ] && port=8080
   printf '\n%s启动隧道 %s%s（模式 %s；token/creds 由 kctl 从存档凭据复用）\n' "$C_B" "$CUR" "$C_RESET" "$mode"
-  port=$(ask "本地端口（被穿透的内核入站端口）" "$port")
+  port=$(ask "本机回源端口（cloudflared 连接它，不对外监听）" "$port")
   case "$port" in ''|*[!0-9]*) printf '%s端口必须是数字%s\n' "$C_R" "$C_RESET"; pause; return 1 ;; esac
   if [ "$mode" = "named" ]; then
     j=$(kc tunnel start --name "$CUR" --tunnel named --port "$port" --timeout 45)

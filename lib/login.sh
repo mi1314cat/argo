@@ -566,7 +566,9 @@ login_cmd_start() {
   local cert="${1:-}" timeout="${2:-$ARGO_LOGIN_DEFAULT_TIMEOUT}" force="${3:-0}"
   local bin
   if [ -z "$cert" ]; then cert="$ARGO_LOGIN_CERT_DEFAULT"; fi
-  cert="${cert/#\~/$HOME}"
+  # systemd/PCC 子进程可能没有 HOME（set -u 下 $(HOME) 会直接 unbound）；
+  # 没有 HOME 时不要展开 ~，交给 login_abs_path 按当前目录解析。
+  if [ -n "${HOME:-}" ]; then cert="${cert/#\~/$HOME}"; fi
   cert=$(login_abs_path "$cert")
 
   login_ensure_dirs || { login_mark_failed "STATE_DIR_UNAVAILABLE" "无法创建状态目录"; login_result_from_state; return "$LOGIN_RC"; }
@@ -701,7 +703,7 @@ tunnel_create_local() {
     return 3
   fi
   cert="${cert:-$ARGO_LOGIN_CERT_DEFAULT}"
-  cert="${cert/#\~/$HOME}"
+  if [ -n "${HOME:-}" ]; then cert="${cert/#\~/$HOME}"; fi
   cert=$(login_abs_path "$cert")
   if [ ! -s "$cert" ]; then
     ARGO_OUT_DATA=$(printf '{"created":false,"reused":false,"reason":"NOT_LOGGED_IN","cert":%s,"message":"还没有 cert.pem，先跑 kctl.sh tunnel login"}' "$(jstr "$cert")")
