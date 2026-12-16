@@ -345,7 +345,7 @@ Argo **不直接改内核配置**。它唯一会调用的是：
 ```jsonc
 {
   "origin": {"port": 18080, "proto": "http", "host": "127.0.0.1", "url": "http://127.0.0.1:18080"},
-  "stale": true,                                  // 域名超时 或 上次 sync 失败
+  "stale": true,                                  // 上次 sync 失败 或 当前域名与已同步域名不一致
   "sync": {"failed": true, "error": "KERNEL_REFUSED: …", "attachments": 2, "updated_at": "…"},
   "attachments": [{"node":"node1","project":"xray","port":443,"synced_domain":"..."}],
   "attachments_count": 2,

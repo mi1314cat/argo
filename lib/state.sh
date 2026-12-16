@@ -151,7 +151,8 @@ domain_record() {
   return 1
 }
 
-# 域名可用性判定：拿到时间超过阈值算 stale（quick 隧道建议 6h）
+# 域名年龄：只做展示（domain_age_s），**不用于 stale 判定**。
+# 长期稳定、公网可达的域名年龄大是正常状态；stale 见 lib/tunnels.sh tunnel_stale_of。
 domain_age_seconds() {
   local at now t
   at=$(state_get DOMAIN_AT "")
@@ -159,10 +160,4 @@ domain_age_seconds() {
   t=$(date -u -d "$at" +%s 2>/dev/null) || { printf '0'; return 0; }
   now=$(argo_now)
   [ "$now" -ge "$t" ] && printf '%s' "$((now - t))" || printf '0'
-}
-
-domain_is_stale() {
-  local age limit="${ARGO_DOMAIN_STALE_S:-21600}"
-  age=$(domain_age_seconds)
-  [ "$age" -gt "$limit" ]
 }

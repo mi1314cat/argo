@@ -835,10 +835,16 @@ cmd_health() {
   local n out="" c=0 j r dom ch re acts
   while IFS= read -r n; do
     [ -n "$n" ] || continue
-    j=$(ARGO_TUNNEL_NAME="$n" ARGO_ETC_DIR="$ARGO_ETC_BASE" ARGO_STATE_DIR="$ARGO_STATE_BASE" \
-        bash "$SELF_DIR/kctl.sh" health --json 2>/dev/null)
-    r=$(jget "$j" running); dom=$(jget "$j" domain); ch=$(jget "$j" domain_changed)
-    re=$(jget "$j" restarted); acts=$(jget "$j" actions)
+    # 必须显式 --name：子进程的 health 默认走 default，仅靠 ARGO_TUNNEL_NAME 环境
+    # 会在 cmd_health 的 scope_for_name 里被覆盖成 default，导致每条隧道都读
+    # default 的状态/域名（RN 2026-12-16：3 条 running 全报 false、域名串台）。
+    j=$(ARGO_ETC_DIR="$ARGO_ETC_BASE" ARGO_STATE_DIR="$ARGO_STATE_BASE" \
+        bash "$SELF_DIR/kctl.sh" health --name "$n" --json 2>/dev/null)
+    # jget 返回 JSON 字面量 true/false；聚合字段要用 jbool 输出布尔值，
+    # 必须先用 jget_bool 归一成 1/0（旧代码直接把 "false"/"true" 传给 jbool，
+    # 只有 "1" 才算 true，于是 running 永远被写成 false）。
+    r=$(jget_bool "$j" running); dom=$(jget "$j" domain); ch=$(jget_bool "$j" domain_changed)
+    re=$(jget_bool "$j" restarted); acts=$(jget "$j" actions)
     out="${out:+$out,}{\"name\":$(jstr "$n"),\"running\":$(jbool "$r"),\"domain\":$(jstr_or_null "$dom"),\"domain_changed\":$(jbool "$ch"),\"restarted\":$(jbool "$re"),\"actions\":$(jstr "$acts")}"
     c=$((c + 1))
   done <<EOF

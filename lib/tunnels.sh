@@ -192,19 +192,22 @@ tunnel_uptime_of() {
   [ "$now" -ge "$started" ] && printf '%s' "$((now - started))" || printf '0'
 }
 
+# stale 语义（status / tunnel domain / tunnels list 共用，全部读同一份 state.env）：
+#   1) 上次 sync / 节点回写失败（SYNC_FAILED=1）
+#   2) 当前域名与上次同步的域名不一致（DOMAIN_CURRENT != SYNC_DOMAIN，SYNC_DOMAIN 非空）
+# DOMAIN_AT 只用于展示 domain_age_s；**年龄本身不代表失效**。旧实现按
+# DOMAIN_AT 超过 6h 直接判 stale，会把长期稳定运行、公网 200 的 quick/named
+# 隧道全标黄（RN 实测 3 条 running 却全部 stale:true），属于假 stale。
+# health 的本机回环探测失败也不在这里判 stale（VPS 出站策略可能挡住回环，
+# 外网仍 200；详情看 status.last_error / journal）。
 tunnel_stale_of() {
-  local n="${1:-default}" at t now age limit="${ARGO_DOMAIN_STALE_S:-21600}" stale=0
-  at=$(tunnel_state_get "$n" DOMAIN_AT "")
-  if [ -n "$at" ]; then
-    t=$(date -u -d "$at" +%s 2>/dev/null || printf '0')
-    argo_is_uint "$t" || t=0
-    now=$(argo_now)
-    if [ "$t" -gt 0 ] && [ "$now" -ge "$t" ]; then
-      age=$((now - t))
-      [ "$age" -gt "$limit" ] && stale=1
-    fi
-  fi
+  local n="${1:-default}" cur synced stale=0
   [ "$(tunnel_state_get "$n" SYNC_FAILED "0")" = "1" ] && stale=1
+  cur=$(tunnel_state_get "$n" DOMAIN_CURRENT "")
+  synced=$(tunnel_state_get "$n" SYNC_DOMAIN "")
+  if domain_valid "$cur" && [ -n "$synced" ] && [ "$cur" != "$synced" ]; then
+    stale=1
+  fi
   printf '%s' "$stale"
 }
 

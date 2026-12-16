@@ -20,6 +20,7 @@ bash kctl.sh <命令> --json      # 单行 JSON 信封：{ok,code,message,data,m
 - `bash tests/origin-attach.sh`（62 项：attach 校验）
 - `bash tests/rate-limit.sh`（12 项：429 限流识别 + 探测失败不重启）
 - `bash tests/cflogin.sh`（91 项：网页授权状态机 waiting/done/failed/expired + cert 建 named + 幂等）
+- `bash tests/health-all.sh`（42 项：health --all 多隧道 running/domain 不串台 + stale 语义 + 退避护栏）
 
 真机验证在**测试服务器**上做（`ssh <测试机>`），不要在开发工作站跑批量/长时间测试。
 

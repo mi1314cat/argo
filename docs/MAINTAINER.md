@@ -79,7 +79,8 @@
   快照不推进、已改成功的节点**回退到上一个域名**，并且：
     * 回退成功必须 `attach_mark_synced` 把记录也退回旧域名，否则下次 sync 会误判"已同步"而跳过；
     * 写 journal `sync_failed`（含 node/project/server/reason）+ `SYNC_FAILED=1`；
-    * `status.stale` 把 `SYNC_FAILED` 也算进去，PCC 才看得见。
+    * `status.stale` 把 `SYNC_FAILED`（以及当前域名与 `SYNC_DOMAIN` 不一致）也算进去，PCC 才看得见；
+      域名年龄 `domain_age_s` 只做展示，不参与 stale 判定。
 - 改完必须跑 `bash tests/origin-attach.sh`：它用假内核记录 argv，能证明"调了什么、没调什么"。
 
 ### 3.5 改退避参数

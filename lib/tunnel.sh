@@ -413,7 +413,7 @@ tunnel_status() {
   mode=$(state_get MODE "$(conf_get MODE "")")
   domain=$(domain_current_get)
   age=$(domain_age_seconds)
-  stale=0; domain_is_stale && stale=1
+  stale=$(tunnel_stale_of "$ARGO_TUNNEL_NAME")
   now=$(argo_now)
   started_at=$(state_get STARTED_AT "0"); argo_is_uint "$started_at" || started_at=0
   if [ "$started_at" -gt 0 ] && [ "$running" = "1" ]; then uptime=$((now - started_at)); else uptime=0; fi
@@ -437,11 +437,10 @@ tunnel_status() {
     *)   origin_url="${origin_proto}://${origin_host}:${origin_port}" ;;
   esac
 
-  # 同步失败（含节点回写失败）也算 stale：域名/节点已经不同步了
+  # stale 由 tunnel_stale_of 统一判定（sync 失败 / 域名未同步），与 tunnels list 同源
   attach_n=$(attach_count)
   sync_failed=$(state_get SYNC_FAILED "0")
   sync_error=$(state_get SYNC_ERROR "")
-  [ "$sync_failed" = "1" ] && stale=1
 
   ARGO_OUT_DATA=$(printf '{"running":%s,"unit_state":%s,"mode":%s,"supervisor":%s,"port":%s,"pid":%s,"domain":%s,"domain_age_s":%s,"domain_generation":%s,"stale":%s,"uptime_s":%s,"started_at":%s,"reconnects":%s,"next_retry_in":%s,"last_error":{"code":%s,"message":%s,"ts":%s},"last_error_message":%s,"origin":{"port":%s,"proto":%s,"host":%s,"url":%s},"sync":{"target":%s,"updated_at":%s,"domain":%s,"failed":%s,"error":%s,"attachments":%s},"attachments":%s,"attachments_count":%s,"journal_count":%s,"cloudflared":%s,"unit":%s}' \
     "$(jbool "$running")" "$(jstr "$unit_state")" "$(jstr "$mode")" "$(jstr "$sup")" \
@@ -519,7 +518,7 @@ tunnel_domain() {
     domain=$(conf_get DOMAIN "")
   fi
 
-  age=$(domain_age_seconds); stale=0; domain_is_stale && stale=1
+  age=$(domain_age_seconds); stale=$(tunnel_stale_of "$ARGO_TUNNEL_NAME")
 
   if [ -z "$domain" ]; then
     local why="tunnel 未运行"
