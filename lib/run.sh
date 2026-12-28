@@ -78,6 +78,7 @@ case "$MODE" in
   quick)
     argo_valid_port "$PORT" || { echo "argo-run: invalid PORT '$PORT'" >&2; exit 2; }
     args+=(--url "$ORIGIN_URL" --protocol "$PROTO" --loglevel info)
+    [ "$ORIGIN_PROTO" = "https" ] && args+=(--no-tls-verify)
     ;;
   named)
     # ---- ingress（模型①：一条隧道多 hostname）----

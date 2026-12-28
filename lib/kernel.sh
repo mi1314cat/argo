@@ -501,6 +501,11 @@ attach_sync_pending() {
     SYNC_ATTACH_ATTEMPTED=$((SYNC_ATTACH_ATTEMPTED + 1))
     node_attach_apply "$p" "$n" "$domain" "$domain" "${pt:-$ARGO_DEF_ATTACH_PORT}"
     rc=$?
+    if [ "$rc" != "0" ] && [ "$rc" = "4" ]; then
+      # 节点已删：清悬空 link，不堵整链
+      grep -v "^$n	$p	" "$ARGO_ATTACH_FILE" > "$ARGO_ATTACH_FILE.tmp" 2>/dev/null && mv "$ARGO_ATTACH_FILE.tmp" "$ARGO_ATTACH_FILE"
+      continue
+    fi
     if [ "$rc" != "0" ]; then
       SYNC_ATTACH_FAILED_NODE="$n"
       SYNC_ATTACH_FAILED_PROJECT="$p"
