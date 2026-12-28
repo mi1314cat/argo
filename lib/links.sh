@@ -266,7 +266,7 @@ link_attach_local_service() {
 links_after_kernel_attach() {
   local project="$1" node="$2" tn="$3" domain="$4" port="$5"
   local ref="${project}:${node}" oport oproto ohost
-  links_put kernel-node "$ref" "$tn" "$domain" "/" "${port:-$ARGO_DEF_ATTACH_PORT}" \
+  links_put kernel-node "$ref" "$tn" "$domain" "${ATTACH_PATH:-/}" "${port:-$ARGO_DEF_ATTACH_PORT}" \
     "http" "127.0.0.1" "" "" "$domain" || return 1
   links_materialize || true
   # named 隧道：顺手把该域名补进 ingress（模型①：一条隧道多个 hostname）
@@ -274,7 +274,9 @@ links_after_kernel_attach() {
     oport=$(conf_get ORIGIN_PORT "$(conf_get PORT "$ARGO_DEF_PORT")")
     oproto=$(conf_get ORIGIN_PROTO "$ARGO_DEF_ORIGIN_PROTO")
     ohost=$(conf_get ORIGIN_HOST "$ARGO_DEF_ORIGIN_HOST")
-    if route_add_core "$domain" "/" "$oport" "$oproto" "$ohost" "" "" "$tn" >/dev/null 2>&1; then
+    # 节点 path（如 WS /argo-ws）与 landing 根路径 / 同 hostname 共存靠 path 分流；
+    # 无 path 时仍是 /（整域名指节点 origin，旧行为）
+    if route_add_core "$domain" "${ATTACH_PATH:-/}" "$oport" "$oproto" "$ohost" "" "" "$tn" >/dev/null 2>&1; then
       links_materialize || true
     fi
   fi

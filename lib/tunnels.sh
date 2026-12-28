@@ -420,6 +420,7 @@ argo_render_ingress() {
     if [ -n "$creds" ] && [ -f "$creds" ]; then printf 'credentials-file: %s\n' "$creds"; fi
     printf 'ingress:\n'
     while IFS=$'\t' read -r host path oport oproto ohost sdir sport _ts || [ -n "${host:-}" ]; do
+      # 路由按 path 长度降序渲染（见下方排序管道）：具体路径先匹配，landing / 兜底
       [ -n "${host:-}" ] || continue
       [ "$sdir" = "-" ] && sdir=""
       [ "$sport" = "-" ] && sport=""
@@ -441,7 +442,7 @@ argo_render_ingress() {
       if [ "${oproto:-http}" = "https" ]; then
         printf '    originRequest:\n      noTLSVerify: true\n'
       fi
-    done <"$ARGO_ROUTES_FILE"
+    done < <(awk -F'\t' '{print length($2) "\t" $0}' "$ARGO_ROUTES_FILE" | sort -t"$(printf '\t')" -k1,1 -rn | cut -f2-)  # 长 path 先匹配，landing / 兜底
     printf '  - service: http_status:404\n'
   } >"$tmp" 2>/dev/null || { rm -f "$tmp" 2>/dev/null || true; return 1; }
   chmod 0640 "$tmp" 2>/dev/null || true
