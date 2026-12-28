@@ -509,7 +509,7 @@ attach_sync_pending() {
     if [ "$rc" != "0" ] && { [ "$rc" = "4" ] || [ "${ATTACH_ERR_CODE:-}" = "NODE_NOT_FOUND" ]; }; then
       # 节点已删：清悬空 attachment+link，不堵整链（rc 经原生 CLI 映射为 1，
       # 必须认 NODE_NOT_FOUND 错误码，只认 rc=4 永远清不掉）
-      grep -v "^$n	$p	" "$ARGO_ATTACH_FILE" > "$ARGO_ATTACH_FILE.tmp" 2>/dev/null && mv "$ARGO_ATTACH_FILE.tmp" "$ARGO_ATTACH_FILE"
+      awk -F'\t' -v n="$n" -v p="$p" '!($1==n && $2==p)' "$ARGO_ATTACH_FILE" > "$ARGO_ATTACH_FILE.tmp" 2>/dev/null && mv "$ARGO_ATTACH_FILE.tmp" "$ARGO_ATTACH_FILE"  # grep \t 非 tab，清不掉会被 links 迁移再生
       links_del "${p}:${n}" "$ARGO_TUNNEL_NAME" >/dev/null 2>&1 || true
       links_materialize >/dev/null 2>&1 || true
       journal_add "node_attach_pruned" "NODE_NOT_FOUND" "pruned dangling attachment" \
