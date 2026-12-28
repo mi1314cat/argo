@@ -215,7 +215,7 @@ node_attach_apply() {
   if [ "$rc" = "0" ]; then
     case "$(jget "$KERNEL_CALL_OUT" ok)" in
       false)
-        ATTACH_ERR_CODE="KERNEL_REJECTED"
+        ATTACH_ERR_CODE="${code:-KERNEL_REJECTED}"
         ATTACH_ERR_MESSAGE="${msg:-内核返回 ok=false}"
         return 1
         ;;

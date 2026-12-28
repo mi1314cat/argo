@@ -175,11 +175,12 @@ check "人类模式输出日志正文（2 行）" "[ \"\$(printf '%s\n' \"\$huma
 check "人类模式不含 JSON 信封" "! printf '%s' \"\$human_out\" | grep -q '\"ok\":'"
 # 安全边界：日志被软链到状态目录之外时，必须拒绝读（不是"跟着软链读 /etc/*"）
 mkdir -p "$TMP/escape" "$TMP/escape-etc"
-ln -sf /etc/hostname "$TMP/escape/cloudflared.log"
+printf "ARGO-ESCAPE-SENTINEL\n" > "$TMP/outside-secret.txt"
+ln -sf "$TMP/outside-secret.txt" "$TMP/escape/cloudflared.log"
 j=$(ARGO_STATE_DIR="$TMP/escape" ARGO_ETC_DIR="$TMP/escape-etc" KC logs --json); rc=$?
 chkrc "日志软链到状态目录外 → 退出码 1" "$rc" 1
 check "拒绝读取且给出 LOG_OUTSIDE_STATE_DIR" "printf '%s' \"\$j\" | grep -q 'LOG_OUTSIDE_STATE_DIR'"
-check "没有把 /etc/hostname 的内容吐出来" "! printf '%s' \"\$j\" | grep -q \"\$(head -n1 /etc/hostname)\""
+check "没有把状态目录外文件内容吐出来" "! printf '%s' \"$j\" | grep -q ARGO-ESCAPE-SENTINEL"
 rm -rf "$TMP/escape" "$TMP/escape-etc"
 
 echo "== 9 无快照时 rollback 是"拒绝"而不是"破坏" =="

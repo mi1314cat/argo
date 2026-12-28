@@ -263,7 +263,7 @@ Type=simple
 # token 只从这里进环境变量，不进 argv / 不进 unit 文件内容
 EnvironmentFile=-$ARGO_TOKEN_ENV
 # argo-run 装成 bin/argo-run 后，库在 ../lib；显式给一份 ARGO_LIB 做双保险
-# （R1 真机缺陷 #3：没有它时会 `conf_get: command not found` → unit 3/NOTIMPLEMENTED）
+# （R1 真机缺陷 #3：没有它时会 conf_get command-not-found → unit 3/NOTIMPLEMENTED）
 Environment=ARGO_LIB=$ARGO_PREFIX/lib
 ExecStart=$ARGO_PREFIX/bin/argo-run
 Restart=always
@@ -336,7 +336,7 @@ Environment=ARGO_STATE_DIR=$ARGO_STATE
 # 每个 instance 自己的 token（0600），不进 argv / 不进单元内容
 EnvironmentFile=-$ARGO_ETC/tunnels/%i/token.env
 # argo-run 装成 bin/argo-run 后，库在 ../lib；显式给一份 ARGO_LIB 做双保险
-# （R1 真机缺陷 #3：没有它时会 `conf_get: command not found` → unit 3/NOTIMPLEMENTED）
+# （R1 真机缺陷 #3：没有它时会 conf_get command-not-found → unit 3/NOTIMPLEMENTED）
 Environment=ARGO_LIB=$ARGO_PREFIX/lib
 ExecStart=$ARGO_PREFIX/bin/argo-run
 Restart=always

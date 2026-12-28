@@ -788,9 +788,9 @@ tunnel_health() {
         fi
       else
         state_set PROBE_FAILS "0"
-        # 探测恢复后清掉旧的 PROBE_FAILED/502；否则主界面会永远显示“上次错误”，
-        # 明明已经恢复也看起来像坏了（2026-12-15 RN landing 回退后恢复的现场）。
-        last_error_clear
+        # 探测恢复后清掉旧的 PROBE_FAILED/502；但本轮 sync 刚失败时不能清，
+        # 否则 status.last_error 会把内核拒绝原因吞掉。
+        [ "$(state_get SYNC_FAILED "0")" = "1" ] || last_error_clear
       fi
     else
       journal_add "domain_missing" "DOMAIN_TIMEOUT" "no domain in log while unit active"
