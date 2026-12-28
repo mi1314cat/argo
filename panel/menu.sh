@@ -205,10 +205,12 @@ json_array_strings() {
 }
 
 # 能力表：命令名 + true/false（每行一条）
+# 注意替换后行尾还跟着 ,"since":... 等字段，不能用 $ 锚定，
+# 否则真实 capabilities 一条都匹配不到（诊断页合计恒为 0）。
 caps_rows() {
   printf '%s' "${1-}" \
     | sed -E 's/"([a-z][a-z0-9.]*)":\{"supported":(true|false)/\n\1 \2/g' \
-    | grep -E '^[a-z][a-z0-9.]* (true|false)$' || true
+    | grep -oE '^[a-z][a-z0-9.]* (true|false)' || true
 }
 
 cap_supported() {

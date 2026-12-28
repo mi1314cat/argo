@@ -261,6 +261,14 @@ check "B8 屏上标明当前回源端口 18080" "grep -q '当前回源端口：1
 check "B8 默认端口就是 18080（回车即用它启动）" \
   "grep -q 'tunnel start --name default --tunnel quick --port 18080' '$log'"
 
+# ---- B9 诊断页能力表：真实 capabilities 每项后面都跟 ,"since": 等字段，
+# caps_rows 不能用行尾锚定，否则合计恒为 0（真机复验发现）----
+rc=$(run_panel diag '8\n\n0\n')
+chkrc "B9 诊断页正常退出" "$rc" 0
+out="$TMP/diag.out"
+check "B9 能力表合计 14 项（假 kctl 全量）" "grep -q '合计 14 项能力' '$out'"
+check "B9 不可用 1 项（tunnel.attach）" "grep -q '其中 1 项当前不可用' '$out'"
+
 echo
 printf '结果: %sPASS %s  %sFAIL %s\n' $'\033[32m' "$PASS" $'\033[31m' "$FAIL"$'\033[0m'
 [ "$FAIL" -eq 0 ] || exit 1
