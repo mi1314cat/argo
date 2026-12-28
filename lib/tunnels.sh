@@ -438,6 +438,9 @@ argo_render_ingress() {
           *)   printf '    service: %s://%s:%s\n' "${oproto:-http}" "${ohost:-127.0.0.1}" "$oport" ;;
         esac
       fi
+      if [ "${oproto:-http}" = "https" ]; then
+        printf '    originRequest:\n      noTLSVerify: true\n'
+      fi
     done <"$ARGO_ROUTES_FILE"
     printf '  - service: http_status:404\n'
   } >"$tmp" 2>/dev/null || { rm -f "$tmp" 2>/dev/null || true; return 1; }
