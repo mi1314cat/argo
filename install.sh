@@ -2,6 +2,8 @@
 # install.sh —— 装 cloudflared + 落 systemd 单元（Restart=always / RestartSec=30）
 #
 # 用法：
+#   bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/argo/main/install.sh)
+#                                         # 一键入口（自动拉仓库包后进交互确认）
 #   bash install.sh --yes                 # 非交互安装（TUI 与 PCC 都用这个）
 #   bash install.sh --yes --dry-run       # 只打印将要做什么，不写盘
 #   bash install.sh --yes --no-start      # 装代码与单元，但不启动/不 enable 隧道
@@ -19,6 +21,37 @@
 set -uo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# 一键入口 bash <(curl -fsSL .../main/install.sh) 只有这一个文件，
+# 同目录没有 lib/。此时先拉整个仓库包，解到临时目录后原样 re-exec
+# （参数与 ARGO_* 环境变量都保留），否则 source lib 必失败。
+if [ ! -f "$SELF_DIR/lib/common.sh" ]; then
+  if [ "${ARGO_BOOTSTRAP:-}" = "1" ]; then
+    echo "install.sh: 拉取仓库后仍找不到 lib/common.sh" >&2; exit 7
+  fi
+  _argo_repo="${ARGO_REPO_URL:-https://github.com/mi1314cat/argo}"
+  _argo_tmp="$(mktemp -d)" || { echo "install.sh: mktemp 失败" >&2; exit 7; }
+  echo "install.sh: 一键模式，拉取 $_argo_repo ..."
+  _argo_ok=0
+  for _argo_url in \
+    "https://codeload.github.com/mi1314cat/argo/tar.gz/refs/heads/main" \
+    "$_argo_repo/archive/refs/heads/main.tar.gz" \
+    "https://ghproxy.net/$_argo_repo/archive/refs/heads/main.tar.gz" \
+    "https://gh-proxy.com/$_argo_repo/archive/refs/heads/main.tar.gz"; do
+    if command -v curl >/dev/null 2>&1; then
+      curl -fsSL --connect-timeout 8 -m 120 "$_argo_url" -o "$_argo_tmp/repo.tgz" 2>/dev/null || continue
+    elif command -v wget >/dev/null 2>&1; then
+      wget -qO "$_argo_tmp/repo.tgz" --timeout=120 "$_argo_url" 2>/dev/null || continue
+    else
+      echo "install.sh: 需要 curl 或 wget" >&2; exit 7
+    fi
+    if tar -xzf "$_argo_tmp/repo.tgz" -C "$_argo_tmp" --strip-components=1 2>/dev/null \
+       && [ -f "$_argo_tmp/lib/common.sh" ] && [ -f "$_argo_tmp/install.sh" ]; then
+      _argo_ok=1; break
+    fi
+  done
+  [ "$_argo_ok" = "1" ] || { echo "install.sh: 下载仓库失败" >&2; rm -rf "$_argo_tmp"; exit 7; }
+  ARGO_BOOTSTRAP=1 exec bash "$_argo_tmp/install.sh" "$@"
+fi
 # shellcheck source=lib/common.sh
 . "$SELF_DIR/lib/common.sh"
 # shellcheck source=lib/json.sh
@@ -216,6 +249,7 @@ run install -m 0755 "$SELF_DIR/panel/menu.sh" "$ARGO_PREFIX/panel/menu.sh"
 # 唯一构造 cloudflared 命令行的入口：systemd 的 ExecStart 指向它（静态单元，切模式不重写）
 run install -m 0755 "$SELF_DIR/lib/run.sh" "$ARGO_PREFIX/bin/argo-run"
 # 终端面板快捷方式（可选，失败不影响）
+[ "$DRY_RUN" != "1" ] && mkdir -p "$ARGO_BIN_DIR" 2>/dev/null || true
 run ln -sf "$ARGO_PREFIX/kctl.sh" "$ARGO_BIN_DIR/argo-kctl"
 run ln -sf "$ARGO_PREFIX/panel/menu.sh" "$ARGO_BIN_DIR/argo"
 
@@ -373,8 +407,11 @@ if [ "$DRY_RUN" != "1" ]; then
   if argo_systemd_ok; then
     systemctl daemon-reload || say "   warning: daemon-reload 失败"
     # health 定时器常开：隧道没在跑时它什么也不做（INTENT!=running 直接跳过）
-    systemctl enable --now "$ARGO_HEALTH_TIMER" 2>/dev/null || say "   warning: enable $ARGO_HEALTH_TIMER 失败"
-    say "   已启用 $ARGO_HEALTH_TIMER（60s 一次）"
+    if systemctl enable --now "$ARGO_HEALTH_TIMER" 2>/dev/null; then
+      say "   已启用 $ARGO_HEALTH_TIMER（60s 一次）"
+    else
+      say "   warning: enable $ARGO_HEALTH_TIMER 失败（单元已落盘）"
+    fi
   else
     say "   未检测到运行中的 systemd：单元已写好，稍后 systemd 起来会生效"
   fi
