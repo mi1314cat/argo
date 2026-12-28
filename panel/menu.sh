@@ -317,8 +317,11 @@ show_result() {
 # header：每屏回答"在跑吗/什么模式/哪条隧道/域名多新/谁在守护/重连几次/上次错什么/挂了几项"
 # ============================================================
 header() {
-  local j running mode dom age stale sup unit rec natts ec em
+  local j running mode dom age stale sup unit rec natts ec em lj lstate lzone
   j=$(kc status --name "$CUR")
+  lj=$(kc tunnel login --status)
+  lstate=$(jget "$lj" state); [ -n "$lstate" ] || lstate="none"
+  lzone=$(jget "$lj" zone)
 
   running=$(jget_bool "$j" running)
   mode=$(jget "$j" mode); [ -n "$mode" ] || mode="-"
@@ -346,6 +349,13 @@ header() {
     fi
   else
     printf '  域名: %s（尚未拿到）%s\n' "$C_Y" "$C_RESET"
+  fi
+  if [ "$lstate" = "done" ]; then
+    printf '  登录: %s已登录（网页授权%s）%s\n' "$C_G" "$( [ -n "$lzone" ] && printf '，zone: %s' "$lzone" )" "$C_RESET"
+  elif [ "$lstate" = "waiting" ]; then
+    printf '  登录: %s等待浏览器确认（剩余 %ss）%s\n' "$C_Y" "$(jget_num "$lj" expires_in)" "$C_RESET"
+  else
+    printf '  登录: %s未登录（%s；临时 quick 免登录，固定 named 需网页授权或 Token）%s\n' "$C_Y" "$(login_state_word "$lstate")" "$C_RESET"
   fi
   printf '  守护: %s / %s   重连: %s   挂载: %s 项\n' "$sup" "$unit" "$rec" "$natts"
   if [ -n "$ec" ] || [ -n "$em" ]; then

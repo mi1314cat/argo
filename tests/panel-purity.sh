@@ -206,7 +206,8 @@ chkrc "B2 不卡死/正常退出" "$rc" 0
 out="$TMP/nologin.out"; log="$TMP/nologin.log"
 check "B2 打印「不可用」" "grep -q '不可用' '$out'"
 check "B2 打印 capabilities 给的 reason" "grep -q 'cloudflared 未安装' '$out'"
-check "B2 没有调用 tunnel login（不硬做）" "! grep -q 'tunnel login' '$log'"
+check "B2 没有发起 tunnel login（状态头只查 --status，不硬做）" "! grep -qx 'tunnel login --json' '$log'"
+check "B2 状态头显示登录状态" "grep -q '登录:' '$out'"
 check "B2 没有调用 tunnel create（不硬做）" "! grep -q 'tunnel create' '$log'"
 
 # ---- B3 从来没有登录记录（state=none）才新开网页授权；非阻塞 ----
