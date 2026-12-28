@@ -266,6 +266,36 @@ j=$(KC "$TMP/s4" tunnel attach --node n1 --project xray --json); rc=$?
 chkrc "无域名 attach → 退出码 1" "$rc" 1
 check "给 DOMAIN_UNAVAILABLE 而不是假装成功" "printf '%s' \"\$j\" | grep -q 'DOMAIN_UNAVAILABLE'"
 
+echo "== 13 原生 CLI 回退：kctl 未声明时走 sbcli 形态 =="
+FAKE_NATIVE="$TMP/bin/native-sbcli"
+export NLOG="$TMP/native.argv.log"
+cat >"$FAKE_NATIVE" <<'FAKE'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${NLOG:-/dev/null}"
+case "${1:-}" in
+  capabilities)
+    printf '{"ok":true,"code":0,"error":null,"data":{"commands":{"server.node.set-endpoint":{"supported":true}}}}\n'
+    exit 0 ;;
+  node)
+    if [ "${2:-}" = "set-endpoint" ]; then
+      printf '{"ok":true,"code":0,"error":null,"data":{"tag":"native1"}}\n'
+      exit 0
+    fi
+    exit 2 ;;
+  *) exit 2 ;;
+esac
+FAKE
+chmod +x "$FAKE_NATIVE"
+: >"$NLOG"; : >"$KLOG"
+KSUPPORT=0
+j=$(ARGO_KERNEL_NATIVE_SING_BOX="$FAKE_NATIVE" KC "$TMP/s3" tunnel attach \
+      --node native1 --project sing-box --json); rc=$?
+KSUPPORT=1
+chkrc "kctl 未声明但原生 CLI 支持 → attach 成功" "$rc" 0
+check "原生 CLI 收到 node set-endpoint argv" \
+  "grep -qxF 'node set-endpoint --name native1 --server $C3 --sni $C3 --port 443' \"\$NLOG\""
+check "kctl 没有收到 set-endpoint（只探测）" "! grep -q 'set-endpoint' \"\$KLOG\""
+
 echo
 printf '结果: %sPASS %s  %sFAIL %s\n' $'\033[32m' "$PASS" $'\033[31m' "$FAIL"$'\033[0m'
 [ "$FAIL" -eq 0 ] || exit 1

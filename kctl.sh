@@ -325,7 +325,7 @@ cmd_capabilities() {
   [ "$start_ok" = "1" ] && named_ok=1 || named_ok=0
   domain_sync_ok=1
 
-  # attach 的真实判据：能找到一个内核 kctl（能力本身在 attach 时再探）
+  # attach 的真实判据：能找到一个内核 kctl 或原生 CLI（能力本身在 attach 时再探）
   for kp in xray mihomo sing-box; do
     if k=$(kernel_kctl_find "$kp" 2>/dev/null); then
       attach_ok=1; kernel_kctl="$k"
@@ -333,9 +333,13 @@ cmd_capabilities() {
       kernel_kctl_remember "$kp" "$k" >/dev/null 2>&1 || true
       break
     fi
+    if kernel_native_available "$kp" 2>/dev/null; then
+      attach_ok=1; kernel_kctl="${KERNEL_NATIVE_ARGV[*]}"
+      break
+    fi
   done
   if [ "$attach_ok" != "1" ]; then
-    attach_reason="未发现内核 kctl（探测过 /opt/<project>、/root/catmi/<project>、ARGO_KERNEL_DIR；可用 ARGO_KERNEL_KCTL 指定）"
+    attach_reason="未发现内核 kctl 或原生 CLI（探测过 /opt/<project>、/root/catmi/<project>、ARGO_KERNEL_DIR；可用 ARGO_KERNEL_KCTL/ARGO_KERNEL_NATIVE_* 指定）"
   fi
 
   ARGO_OUT_DATA=$(cat <<JSON

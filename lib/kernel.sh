@@ -9,9 +9,13 @@
 #     <kernel>/kctl.sh server node set-endpoint \
 #        --name <node> --server <argo-domain> --sni <argo-domain> --port 443 --json
 #
-#   内核侧当前还没实现这条命令（本仓库按契约先调用）：
-#     * capabilities 里声明 commands["server.node.set-endpoint"].supported=true 即可被 Argo 识别；
-#     * 没有声明 / 声明 false → Argo 返回 UNSUPPORTED(3)，**不假装改动**；
+#   内核侧实现（四仓原生 CLI 已落地）：
+#     * xray:     xcore --json server node set-endpoint --name N --server D --sni D --port 443
+#     * sing-box: sbcli.py --json node set-endpoint --name N --server D --sni D --port 443
+#     * mihomo:   mihomo_cli.py --json node set-endpoint --name N --server D --sni D --port 443
+#     * hysteria2: UDP/QUIC 不能进隧道，kctl 明确 UNSUPPORTED(3)
+#     * 旧布局仍可走 <kernel>/kctl.sh server node set-endpoint（capabilities 声明为准）；
+#       kctl 不存在/未声明时回退原生 CLI，两条路都没有 → UNSUPPORTED(3)，**不假装改动**；
 #     * 内核是权威：Argo 只在 $ARGO_ATTACH_FILE 里记"我让它改过什么"，不存节点真源。
 #
 # 退出码沿用全项目约定：0 成功 / 1 内部错 / 2 参数错 / 3 不支持 / 6 超时
@@ -187,6 +191,89 @@ kernel_set_endpoint() {
   return "$KERNEL_CALL_RC"
 }
 
+# ============================================================
+# 原生 CLI 回退：新面板仓没有 kctl.sh，set-endpoint 在各自 CLI 里。
+# ARGO_KERNEL_NATIVE_<PROJECT> 可显式指定原生 CLI 可执行文件（测试/多实例）。
+# ============================================================
+KERNEL_NATIVE_ARGV=()
+kernel_native_argv() {
+  local project="$1" var override script=""
+  var="ARGO_KERNEL_NATIVE_$(kernel_env_suffix "$project")"
+  override="${!var:-}"
+  if [ -n "$override" ]; then
+    [ -x "$override" ] || return 1
+    KERNEL_NATIVE_ARGV=("$override")
+    return 0
+  fi
+  case "$project" in
+    xray)
+      command -v xcore >/dev/null 2>&1 || return 1
+      KERNEL_NATIVE_ARGV=(xcore --json) ;;
+    sing-box)
+      script="/root/catmi/sing-box/conf/sbcli.py"
+      [ -f "$script" ] || return 1
+      KERNEL_NATIVE_ARGV=(python3 "$script" --json) ;;
+    mihomo)
+      script="/root/catmi/mihomo/src/mihomo_cli.py"
+      [ -f "$script" ] || return 1
+      KERNEL_NATIVE_ARGV=(python3 "$script" --json) ;;
+    *) return 1 ;;  # hysteria2 原生即 kctl.sh，且明确不支持隧道
+  esac
+  return 0
+}
+
+kernel_native_available() { kernel_native_argv "$1"; }
+
+# kernel_native_apply <project> <node> <server> <sni> <port>
+#   0 已回写 / 1 内核报错 / 3 内核明确不支持 / 4 原生 CLI 不存在 / 6 超时
+kernel_native_apply() {
+  local project="$1" node="$2" server="$3" sni="$4" port="$5"
+  local out="" rc=0 seg="" msg=""
+  kernel_native_argv "$project" || return 4
+  out=$(kernel_run "${KERNEL_NATIVE_ARGV[@]}" capabilities 2>/dev/null); rc=$?
+  if [ "$rc" = "124" ]; then
+    ATTACH_ERR_CODE="KERNEL_TIMEOUT"
+    ATTACH_ERR_MESSAGE="内核原生 CLI capabilities 超时（${ARGO_KERNEL_TIMEOUT:-20}s）"
+    return 6
+  fi
+  seg=$(printf '%s' "$out" | grep -o '"server\.node\.set-endpoint"[^}]*}' | head -n1)
+  if [ -z "$seg" ] || ! printf '%s' "$seg" | grep -q '"supported"[[:space:]]*:[[:space:]]*true'; then
+    ATTACH_ERR_CODE="UNSUPPORTED"
+    ATTACH_ERR_MESSAGE="${project} 原生 CLI 未声明 ${ARGO_KERNEL_SET_ENDPOINT_CAP}（内核版本未实现）"
+    return 3
+  fi
+  case "$project" in
+    xray)
+      out=$(kernel_run "${KERNEL_NATIVE_ARGV[@]}" server node set-endpoint \
+        --name "$node" --server "$server" --sni "$sni" --port "$port" 2>/dev/null) ;;
+    *)
+      out=$(kernel_run "${KERNEL_NATIVE_ARGV[@]}" node set-endpoint \
+        --name "$node" --server "$server" --sni "$sni" --port "$port" 2>/dev/null) ;;
+  esac
+  rc=$?
+  KERNEL_CALL_OUT="$out"
+  if [ "$rc" = "124" ]; then
+    ATTACH_ERR_CODE="KERNEL_TIMEOUT"
+    ATTACH_ERR_MESSAGE="内核 set-endpoint 超时（${ARGO_KERNEL_TIMEOUT:-20}s）"
+    return 6
+  fi
+  if [ "$rc" = "0" ] && printf '%s' "$out" | grep -q '"ok"[[:space:]]*:[[:space:]]*true'; then
+    return 0
+  fi
+  msg=$(jget "$out" message)
+  [ -n "$msg" ] || msg=$(jget "$out" error)
+  case "$msg" in '{'*) msg="" ;; esac  # xcore error 是对象，jget 展不开时别把 JSON 当文案
+  if printf '%s' "$out" | grep -q '"unsupported"[[:space:]]*:[[:space:]]*true' \
+     || printf '%s' "$out" | grep -q '"code"[[:space:]]*:[[:space:]]*"UNSUPPORTED"'; then
+    ATTACH_ERR_CODE="UNSUPPORTED"
+    ATTACH_ERR_MESSAGE="${msg:-${project} 节点不支持进 Argo 隧道}"
+    return 3
+  fi
+  ATTACH_ERR_CODE="KERNEL_ERROR"
+  ATTACH_ERR_MESSAGE="${msg:-${project} 原生 CLI set-endpoint 失败（rc=$rc）}"
+  return 1
+}
+
 # node_attach_apply <project> <node> <server> <sni> <port>
 #   0 已由内核完成回写 / 1 内核报错 / 3 内核没有这个能力 / 6 超时
 #   失败时设置 ATTACH_ERR_CODE / ATTACH_ERR_MESSAGE（供 journal + 信封使用）
@@ -195,15 +282,21 @@ node_attach_apply() {
   local kctl="" probe_rc=0 rc=0 code="" msg=""
   ATTACH_ERR_CODE=""
   ATTACH_ERR_MESSAGE=""
-  kctl=$(kernel_kctl_find "$project") || {
+  if ! kctl=$(kernel_kctl_find "$project"); then
+    # 新面板仓没有 kctl.sh：回退原生 CLI（xcore/sbcli/mihomo_cli）
+    kernel_native_apply "$project" "$node" "$server" "$sni" "$port"; rc=$?
+    if [ "$rc" != "4" ]; then return "$rc"; fi
     ATTACH_ERR_CODE="KERNEL_KCTL_NOT_FOUND"
-    ATTACH_ERR_MESSAGE="未发现 ${project} 的 kctl.sh（探测过 /opt/${project}、/root/catmi/${project}、ARGO_KERNEL_DIR；也可用 ARGO_KERNEL_KCTL 显式指定）"
+    ATTACH_ERR_MESSAGE="未发现 ${project} 的 kctl.sh 或原生 CLI（探测过 /opt/${project}、/root/catmi/${project}、ARGO_KERNEL_DIR；也可用 ARGO_KERNEL_KCTL/ARGO_KERNEL_NATIVE_* 显式指定）"
     return 3
-  }
+  fi
   # 找到就记进 state：health 定时器/PCC 派发都不带环境变量，下次只能靠它定位
   kernel_kctl_remember "$project" "$kctl" >/dev/null 2>&1 || true
   kernel_probe_set_endpoint "$kctl"; probe_rc=$?
   if [ "$probe_rc" = "1" ]; then
+    # kctl 未声明（旧版/新面板混装）：原生 CLI 声明了就走原生
+    kernel_native_apply "$project" "$node" "$server" "$sni" "$port"; rc=$?
+    if [ "$rc" != "4" ]; then return "$rc"; fi
     ATTACH_ERR_CODE="UNSUPPORTED"
     ATTACH_ERR_MESSAGE="${KERNEL_PROBE_REASON:-内核未声明 ${ARGO_KERNEL_SET_ENDPOINT_CAP}}"
     return 3
@@ -229,12 +322,16 @@ node_attach_apply() {
   fi
   case "$code" in
     UNSUPPORTED|UNKNOWN_COMMAND|UNKNOWN_SUBCOMMAND|NOT_IMPLEMENTED|UNIMPLEMENTED)
+      kernel_native_apply "$project" "$node" "$server" "$sni" "$port"; rc=$?
+      if [ "$rc" != "4" ]; then return "$rc"; fi
       ATTACH_ERR_CODE="UNSUPPORTED"
       ATTACH_ERR_MESSAGE="${msg:-内核不支持 ${ARGO_KERNEL_SET_ENDPOINT_CAP}}"
       return 3
       ;;
   esac
   if [ "$rc" = "3" ]; then
+    kernel_native_apply "$project" "$node" "$server" "$sni" "$port"; rc=$?
+    if [ "$rc" != "4" ]; then return "$rc"; fi
     ATTACH_ERR_CODE="UNSUPPORTED"
     ATTACH_ERR_MESSAGE="${msg:-内核不支持 ${ARGO_KERNEL_SET_ENDPOINT_CAP}}"
     return 3
