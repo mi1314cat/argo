@@ -43,3 +43,6 @@ kctl.sh journal|logs|health --json
 
 - quick 域名公开可达，随机名不是密码；敏感服务用固定隧道 + Access。
 - 不提交 token、cert.pem、credentials、服务器信息。
+
+## 安装布局
+默认 `/root/catmi/argo/{代码,etc,state}`（CATMI_ROOT 可改根）；旧 `/opt/argo`、`/etc/argo`、`/var/lib/argo` 更新时迁移+软链兼容，cert/token/login 不丢；systemd 单元在 `/etc/systemd/system`，命令软链 `/usr/local/bin/{argo,argo-kctl}`。

@@ -7,15 +7,17 @@
 #   bash install.sh --yes                 # 非交互安装（TUI 与 PCC 都用这个）
 #   bash install.sh --yes --dry-run       # 只打印将要做什么，不写盘
 #   bash install.sh --yes --no-start      # 装代码与单元，但不启动/不 enable 隧道
-#   bash install.sh --uninstall           # 停服务、删单元、删代码（保留 /etc/argo 与状态）
+#   bash install.sh --uninstall           # 停服务、删单元、删代码（保留 etc/state 与登录态）
 #   bash install.sh --uninstall --purge   # 连状态与订阅快照一起删
 #   bash install.sh --version 2024.12.0   # 指定 cloudflared 版本（默认 latest）
 #
-# 安装后布局：
-#   /opt/argo/{kctl.sh,lib/*,bin/argo-run,bin/cloudflared,panel/menu.sh}
-#   /etc/argo/{argo.conf,token.env(0600)}   ← token 只走 EnvironmentFile，绝不进 argv
-#   /var/lib/argo/{state.env,journal.jsonl,cloudflared.log,subscription/...}
-#   /etc/systemd/system/{argo-tunnel.service,argo-tunnel@.service,argo-health.service,argo-health.timer}
+# 安装后布局（统一 /root/catmi 方案，CATMI_ROOT 可改根）：
+#   /root/catmi/argo/{kctl.sh,lib/*,bin/argo-run,bin/cloudflared,panel/menu.sh}
+#   /root/catmi/argo/etc/{argo.conf,token.env(0600),cert.pem(0600)} ← token 只走 EnvironmentFile
+#   /root/catmi/argo/state/{state.env,login.json,journal.jsonl,cloudflared.log,subscription/...}
+#   旧路径 /opt/argo、/etc/argo、/var/lib/argo 迁移后留软链兼容（登录态原样搬移）
+#   /etc/systemd/system/{argo-tunnel.service,argo-tunnel@.service,argo-health.service,argo-health.timer}（单元仍在 /etc）
+#   /usr/local/bin/{argo,argo-kctl} 命令软链 → 安装根
 #   （argo-tunnel@.service 是模板单元：命名隧道 instance = argo-tunnel@<name>.service）
 
 set -uo pipefail
@@ -24,11 +26,13 @@ SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # 一键入口 bash <(curl -fsSL .../main/install.sh) 只有这一个文件，
 # 同目录没有 lib/。此时先拉整个仓库包，解到临时目录后原样 re-exec
 # （参数与 ARGO_* 环境变量都保留），否则 source lib 必失败。
-# 从已安装目录运行（面板“安装/更新”走 /opt/argo/install.sh）时本地就是
+# 从已安装目录运行（面板“安装/更新”走 /root/catmi/argo/install.sh 或旧软链）时本地就是
 # 旧缓存：照装只会把旧文件再装一遍、进程不换新代码（SB 实锤同类）。
 # 除卸载外强制拉远端仓库；ARGO_BOOTSTRAP=1 表示已是拉下来的新副本。
 _argo_from_prefix=0
-[ "$SELF_DIR" = "${ARGO_PREFIX:-/opt/argo}" ] && _argo_from_prefix=1
+case "$SELF_DIR" in
+  "${ARGO_PREFIX:-}"|"${CATMI_ROOT:-/root/catmi}/argo"|/opt/argo) _argo_from_prefix=1 ;;
+esac
 case " $* " in *" --uninstall "*) _argo_from_prefix=0 ;; esac
 if [ ! -f "$SELF_DIR/lib/common.sh" ] || [ "$_argo_from_prefix" = "1" ]; then
   if [ "${ARGO_BOOTSTRAP:-}" = "1" ]; then
@@ -107,6 +111,85 @@ need_root() {
   exit "$ARGO_E_UNSUPPORTED"
 }
 
+
+# ============================================================
+# 旧布局迁移（/opt/argo + /etc/argo + /var/lib/argo → $CATMI_ROOT/argo）
+# 只在默认布局时自动做；显式覆盖安装根的隔离安装绝不碰真实旧路径，
+# 测试可用 ARGO_MIGRATE_LEGACY=1 + ARGO_LEGACY_* 指到临时树验证。
+# cert/token/login 原样搬移（mv/cp -a 保权限），冲突（两边都有且不同）
+# 时在动任何文件之前中止，宁可不迁也不丢登录态。
+# ============================================================
+if [ -n "${ARGO_MIGRATE_LEGACY:-}" ]; then
+  DO_MIGRATE="$ARGO_MIGRATE_LEGACY"
+elif [ "$CATMI_ROOT" = "/root/catmi" ] && [ "$ARGO_PREFIX" = "$CATMI_ROOT/argo" ] \
+     && [ "$ARGO_ETC_BASE" = "$ARGO_PREFIX/etc" ] && [ "$ARGO_STATE_BASE" = "$ARGO_PREFIX/state" ]; then
+  DO_MIGRATE=1
+else
+  DO_MIGRATE=0
+fi
+
+# 敏感文件冲突预检：legacy 与 target 同名且内容不同 → 返回 1
+migrate_conflict_check() { # <legacy> <target>
+  local legacy="$1" target="$2" f rel
+  [ -d "$legacy" ] && [ ! -L "$legacy" ] && [ -d "$target" ] || return 0
+  for f in $(cd "$legacy" && find . -type f \( -name cert.pem -o -name token.env \
+              -o -name login.json -o -name argo.conf \) 2>/dev/null); do
+    rel="${f#./}"
+    if [ -f "$target/$rel" ] && ! cmp -s "$legacy/$rel" "$target/$rel"; then
+      echo "install.sh: 迁移冲突 $legacy/$rel 与 $target/$rel 内容不同，中止（请人工确认保留哪份登录态）" >&2
+      return 1
+    fi
+  done
+  return 0
+}
+
+migrate_one() { # <legacy> <target> <label>
+  local legacy="$1" target="$2" label="$3"
+  [ "$DO_MIGRATE" = "1" ] || return 0
+  [ "$legacy" != "$target" ] || return 0
+  if [ "$DRY_RUN" = "1" ]; then
+    say "   [dry-run] 迁移 $label: $legacy → $target，旧路径留软链"
+    return 0
+  fi
+  if [ -L "$legacy" ]; then
+    if [ "$(readlink -f "$legacy" 2>/dev/null)" = "$(readlink -f "$target" 2>/dev/null)" ]; then
+      say "   $label: $legacy 已是软链 → $target"
+      return 0
+    fi
+    say "   warning: $label 旧路径 $legacy 是指向别处的软链，保留不动"
+    return 0
+  fi
+  if [ -d "$legacy" ]; then
+    mkdir -p "$(dirname "$target")" || return 1
+    if [ ! -e "$target" ]; then
+      mv "$legacy" "$target" || return 1
+      say "   $label: 已迁移 $legacy → $target"
+    else
+      # target 已存在（如 etc/state 先建）：无覆盖合并，敏感文件已预检无冲突
+      cp -a -n "$legacy/." "$target/" || return 1
+      rm -rf "$legacy"
+      say "   $label: 已合并迁移 $legacy → $target"
+    fi
+  fi
+  mkdir -p "$target" "$(dirname "$legacy")" || return 1
+  ln -sfn "$target" "$legacy" || return 1
+  say "   $label: 旧路径软链 $legacy → $target"
+}
+
+do_migrate_legacy() {
+  [ "$DO_MIGRATE" = "1" ] || return 0
+  step "0/6 旧布局迁移到 $ARGO_PREFIX（cert/token/login 原样保留）"
+  migrate_conflict_check "$ARGO_LEGACY_ETC" "$ARGO_ETC_BASE" || exit "$ARGO_E_INTERNAL"
+  migrate_conflict_check "$ARGO_LEGACY_STATE" "$ARGO_STATE_BASE" || exit "$ARGO_E_INTERNAL"
+  # health 定时器迁移瞬间别触发；隧道进程由后面更新逻辑重启加载新路径
+  if [ "$DRY_RUN" != "1" ] && argo_systemd_ok; then
+    systemctl stop "$ARGO_HEALTH_TIMER" 2>/dev/null || true
+  fi
+  migrate_one "$ARGO_LEGACY_ETC" "$ARGO_ETC_BASE" "配置/凭据" || exit "$ARGO_E_INTERNAL"
+  migrate_one "$ARGO_LEGACY_STATE" "$ARGO_STATE_BASE" "状态/登录" || exit "$ARGO_E_INTERNAL"
+  migrate_one "$ARGO_LEGACY_PREFIX" "$ARGO_PREFIX" "代码" || exit "$ARGO_E_INTERNAL"
+}
+
 arch_slug() {
   case "$(uname -m)" in
     x86_64|amd64)   printf 'amd64' ;;
@@ -169,24 +252,49 @@ do_uninstall() {
 
   step "删除代码"
   if [ "$DRY_RUN" != "1" ]; then
-    rm -rf "$ARGO_PREFIX"
+    if [ "$PURGE" = "1" ]; then
+      rm -rf "$ARGO_PREFIX"
+    else
+      # etc/state 在安装根内（catmi 布局）：只删代码，保留配置与登录态，
+      # 绝不能 rm -rf 整个安装根把 cert/token/login 一起删掉。
+      case "$ARGO_ETC_BASE" in "$ARGO_PREFIX"/*) _etc_inside=1 ;; *) _etc_inside=0 ;; esac
+      case "$ARGO_STATE_BASE" in "$ARGO_PREFIX"/*) _state_inside=1 ;; *) _state_inside=0 ;; esac
+      if [ "$_etc_inside" = "1" ] || [ "$_state_inside" = "1" ]; then
+        rm -rf "$ARGO_PREFIX/kctl.sh" "$ARGO_PREFIX/install.sh" "$ARGO_PREFIX/lib" \
+               "$ARGO_PREFIX/panel" "$ARGO_PREFIX/bin" "$ARGO_PREFIX/docs"
+      else
+        rm -rf "$ARGO_PREFIX"
+      fi
+    fi
     # 快捷方式 symlink 只删指向本安装根的，别误删用户自己的同名命令
     local _link _target
     for _link in "$ARGO_BIN_DIR/argo" "$ARGO_BIN_DIR/argo-kctl"; do
       _target="$(readlink "$_link" 2>/dev/null || true)"
       case "$_target" in "$ARGO_PREFIX"/*) rm -f "$_link" ;; esac
     done
-  else say "   [dry-run] rm -rf $ARGO_PREFIX + 删 $ARGO_BIN_DIR/{argo,argo-kctl} 快捷方式"; fi
+    # 旧路径兼容软链：代码软链随卸载删；etc/state 软链保留（数据还在），
+    # --purge 时全删。只删指向本安装根的，别动用户自己的软链。
+    if [ "$DO_MIGRATE" = "1" ]; then
+      _target="$(readlink "$ARGO_LEGACY_PREFIX" 2>/dev/null || true)"
+      [ "$_target" = "$ARGO_PREFIX" ] && rm -f "$ARGO_LEGACY_PREFIX"
+      if [ "$PURGE" = "1" ]; then
+        _target="$(readlink "$ARGO_LEGACY_ETC" 2>/dev/null || true)"
+        [ "$_target" = "$ARGO_ETC_BASE" ] && rm -f "$ARGO_LEGACY_ETC"
+        _target="$(readlink "$ARGO_LEGACY_STATE" 2>/dev/null || true)"
+        [ "$_target" = "$ARGO_STATE_BASE" ] && rm -f "$ARGO_LEGACY_STATE"
+      fi
+    fi
+  else say "   [dry-run] 删 $ARGO_PREFIX 代码（保留 etc/state，--purge 全删）+ 删 $ARGO_BIN_DIR/{argo,argo-kctl} 快捷方式"; fi
 
   if [ "$PURGE" = "1" ]; then
     step "删除状态、订阅快照与凭据（--purge）"
     if [ "$DRY_RUN" != "1" ]; then
-      rm -rf "$ARGO_STATE"; rm -rf "$ARGO_ETC"
+      rm -rf "$ARGO_STATE_BASE"; rm -rf "$ARGO_ETC_BASE"
     else
-      say "   [dry-run] rm -rf $ARGO_STATE $ARGO_ETC"
+      say "   [dry-run] rm -rf $ARGO_STATE_BASE $ARGO_ETC_BASE"
     fi
   else
-    say "   保留 $ARGO_ETC 与 $ARGO_STATE（加 --purge 才删）"
+    say "   保留 $ARGO_ETC_BASE 与 $ARGO_STATE_BASE（加 --purge 才删）"
   fi
 
   # 验收：确认没有残余 cloudflared
@@ -216,6 +324,8 @@ if [ "$ASSUME_YES" != "1" ] && [ "$DRY_RUN" != "1" ]; then
   read -r ans
   case "$ans" in y|Y|yes|YES) ;; *) echo "已取消"; exit 0 ;; esac
 fi
+
+do_migrate_legacy
 
 step "1/6 环境检查"
 slug=$(arch_slug) || { echo "不支持的架构: $(uname -m)" >&2; exit "$ARGO_E_UNSUPPORTED"; }
@@ -284,7 +394,16 @@ run ln -sf "$ARGO_PREFIX/panel/menu.sh" "$ARGO_BIN_DIR/argo"
 step "4/6 写配置与目录"
 if [ "$DRY_RUN" != "1" ]; then
   mkdir -p "$ARGO_ETC" "$ARGO_STATE/subscription" || exit "$ARGO_E_INTERNAL"
-  chmod 0750 "$ARGO_ETC" "$ARGO_STATE"
+  # 统一根权限：catmi 与项目根 0750，etc/state 0750，凭据 0600
+  if [ "$ARGO_PREFIX" = "$CATMI_ROOT/argo" ]; then
+    mkdir -p "$CATMI_ROOT" 2>/dev/null || true
+    chmod 0750 "$CATMI_ROOT" 2>/dev/null || true
+  fi
+  chmod 0750 "$ARGO_PREFIX" "$ARGO_ETC" "$ARGO_STATE" 2>/dev/null || true
+  chmod 0750 "$ARGO_ETC_BASE" "$ARGO_STATE_BASE" 2>/dev/null || true
+  find "$ARGO_ETC_BASE" \( -name cert.pem -o -name token.env -o -name '*.json' \) \
+    -type f -exec chmod 0600 {} + 2>/dev/null || true
+  [ -f "$ARGO_STATE_BASE/login.json" ] && chmod 0600 "$ARGO_STATE_BASE/login.json" 2>/dev/null || true
   if [ ! -f "$ARGO_CONF" ]; then
     cat >"$ARGO_CONF" <<'CONF'
 # Argo 运行配置（kctl.sh / argo-run 读取；改完 systemctl restart argo-tunnel 或 kctl tunnel restart）
@@ -345,6 +464,8 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=full
 ProtectHome=read-only
+# 安装根在 /root/catmi 下：ProtectHome 会把 /root 挂只读，必须显式放行本项目目录
+ReadWritePaths=$ARGO_PREFIX $ARGO_ETC_BASE $ARGO_STATE_BASE
 
 [Install]
 WantedBy=multi-user.target
@@ -418,6 +539,7 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=full
 ProtectHome=read-only
+ReadWritePaths=$ARGO_PREFIX $ARGO_ETC_BASE $ARGO_STATE_BASE
 
 [Install]
 WantedBy=multi-user.target

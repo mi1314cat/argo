@@ -357,8 +357,8 @@ tunnel_start() {
     # 2026-12-12 RN 实测：systemd 固定 RestartSec=5 时，429 会被自己刷成持续失败，
     # 而面板只看到一个 exit-code 循环，完全看不出原因。
     local _cflog="" _429=0
-    for _cand in "${ARGO_STATE_DIR:-/var/lib/argo}/cloudflared.log" \
-                 "${ARGO_STATE_DIR:-/var/lib/argo}/tunnels/${ARGO_TUNNEL_NAME:-default}/cloudflared.log"; do
+    for _cand in "${ARGO_STATE_BASE:-${CATMI_ROOT:-/root/catmi}/argo/state}/cloudflared.log" \
+                 "${ARGO_STATE_BASE:-${CATMI_ROOT:-/root/catmi}/argo/state}/tunnels/${ARGO_TUNNEL_NAME:-default}/cloudflared.log"; do
         [ -f "$_cand" ] || continue
         _cflog="$_cand"; break
     done
@@ -544,7 +544,10 @@ tunnel_status() {
 logs_path_safe() {
   local p="${1:-}" base real
   [ -n "$p" ] || return 1
-  base="${ARGO_STATE_BASE:-/var/lib/argo}"
+  base="${ARGO_STATE_BASE:-${CATMI_ROOT:-/root/catmi}/argo/state}"
+  # 旧路径软链兼容：base 本身可能是 /var/lib/argo → catmi/state，
+  # 与 readlink -f 解析后的 real 比较前先把 base 也解析成真实路径。
+  base=$(readlink -f -- "$base" 2>/dev/null || printf '%s' "$base")
   while [ "${base%/}" != "$base" ]; do base="${base%/}"; done
   # readlink -f 会解析符号链接；文件不存在时它仍会解析"存在的父目录部分"
   real=$(readlink -f -- "$p" 2>/dev/null || printf '%s' "$p")

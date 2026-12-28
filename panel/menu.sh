@@ -29,14 +29,16 @@ PANEL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$PANEL_DIR/.." && pwd)"
 KCTL="${ARGO_KCTL:-$ROOT_DIR/kctl.sh}"
 INSTALL_SH="${ARGO_INSTALL_SH:-$ROOT_DIR/install.sh}"
+[ -x "$KCTL" ] || KCTL="${CATMI_ROOT:-/root/catmi}/argo/kctl.sh"
 [ -x "$KCTL" ] || KCTL="/opt/argo/kctl.sh"
+[ -f "$INSTALL_SH" ] || INSTALL_SH="${CATMI_ROOT:-/root/catmi}/argo/install.sh"
 [ -f "$INSTALL_SH" ] || INSTALL_SH="/opt/argo/install.sh"
 
 # 先 common（路径/基础函数），再 json（jget/jnum/jpretty）
 # shellcheck source=lib/common.sh
-. "$ROOT_DIR/lib/common.sh" 2>/dev/null || . /opt/argo/lib/common.sh
+. "$ROOT_DIR/lib/common.sh" 2>/dev/null || . "${CATMI_ROOT:-/root/catmi}/argo/lib/common.sh" 2>/dev/null || . /opt/argo/lib/common.sh
 # shellcheck source=lib/json.sh
-. "$ROOT_DIR/lib/json.sh" 2>/dev/null || . /opt/argo/lib/json.sh
+. "$ROOT_DIR/lib/json.sh" 2>/dev/null || . "${CATMI_ROOT:-/root/catmi}/argo/lib/json.sh" 2>/dev/null || . /opt/argo/lib/json.sh
 
 C_RESET=$'\033[0m'; C_B=$'\033[1m'; C_G=$'\033[32m'; C_R=$'\033[31m'
 C_Y=$'\033[33m'; C_C=$'\033[36m'; C_M=$'\033[35m'
@@ -1082,7 +1084,7 @@ act_install() {
   case "${c:-}" in
     1)
       [ -f "$INSTALL_SH" ] || { printf '%s找不到安装脚本: %s%s\n' "$C_R" "$INSTALL_SH" "$C_RESET"; pause; return 1; }
-      if yes_no "将写入 /opt/argo 与 systemd 单元（Restart=always），确认安装/更新？"; then
+      if yes_no "将写入 ${CATMI_ROOT:-/root/catmi}/argo 与 systemd 单元（Restart=always），确认安装/更新？"; then
         # 唯一例外：安装发生在 kctl 可用之前，因此直接调用仓库自带安装器。
         bash "$INSTALL_SH" --yes
       else

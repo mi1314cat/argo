@@ -31,7 +31,7 @@ bash install.sh --yes
 ./kctl.sh tunnel start --tunnel quick --origin-port 8080 --json
 
 # 3) 命名隧道（域名稳定，长期使用推荐）
-#    方式 A：网页授权（推荐，浏览器点一次登录；cert.pem 落 /etc/argo/cert.pem）
+#    方式 A：网页授权（推荐，浏览器点一次登录；cert.pem 落 /root/catmi/argo/etc/cert.pem）
 ./kctl.sh tunnel login --json                 # 打开返回的 url 登录一次（非阻塞）
 ./kctl.sh tunnel login --status --json        # waiting → done
 ./kctl.sh tunnel create --name home --hostname tunnel.example.com --origin-port 8080 --json
@@ -49,6 +49,14 @@ bash install.sh --yes
 # 5) 终端面板（菜单式，内部只调 kctl.sh）
 ./panel/menu.sh
 ```
+
+## 安装布局（统一 /root/catmi）
+
+默认根 `CATMI_ROOT=/root/catmi`，本项目在 `/root/catmi/argo/{代码,etc,state}`，
+systemd 单元仍在 `/etc/systemd/system`，命令软链 `/usr/local/bin/{argo,argo-kctl}`。
+旧布局 `/opt/argo`、`/etc/argo`、`/var/lib/argo` 在更新时自动迁移（cert/token/login
+原样搬移不丢登录态）并留软链兼容；权限：根/项目/etc/state 0750，凭据 0600。
+覆盖：`CATMI_ROOT` 改根，`ARGO_PREFIX/ARGO_ETC_DIR/ARGO_STATE_DIR` 单独改。
 
 ## 命令面（schema 1，单行 JSON）
 
@@ -109,30 +117,30 @@ bash install.sh --yes
 
 | 方式 | 谁在 Cloudflare 侧建隧道/配 ingress | Argo 怎么用 | 适合 |
 |---|---|---|---|
-| **API token**（手动配） | 你自己在面板建隧道、配 ingress、复制 token | `tunnel start --tunnel named --token T --domain D`；token 只落 `/etc/argo/token.env`（0600），ingress 是远端（remote），本地 `ingress.yml` 不生效 | 你已经在面板管理隧道；或只有 token 的机器 |
-| **网页登录**（cert.pem） | Argo 用账号证书调 `cloudflared tunnel create` / `route dns` | `tunnel login` 浏览器点一次 → 生成 `/etc/argo/cert.pem`（0600）→ `tunnel create` 写 credentials JSON + 本地 ingress，之后 `tunnel start --tunnel named --name <t>` 直接复用 | 想少手配、让 Argo 管本地 ingress；域名长期固定 |
+| **API token**（手动配） | 你自己在面板建隧道、配 ingress、复制 token | `tunnel start --tunnel named --token T --domain D`；token 只落 `/root/catmi/argo/etc/token.env`（0600），ingress 是远端（remote），本地 `ingress.yml` 不生效 | 你已经在面板管理隧道；或只有 token 的机器 |
+| **网页登录**（cert.pem） | Argo 用账号证书调 `cloudflared tunnel create` / `route dns` | `tunnel login` 浏览器点一次 → 生成 `/root/catmi/argo/etc/cert.pem`（0600）→ `tunnel create` 写 credentials JSON + 本地 ingress，之后 `tunnel start --tunnel named --name <t>` 直接复用 | 想少手配、让 Argo 管本地 ingress；域名长期固定 |
 
 - 网页登录是**账号级一次性授权**：`cert.pem` 只在登录回调后由 cloudflared 写出，之后建多条
   named 隧道共用它；当前 cloudflared 的 `login` 实际写 `~/.cloudflared/cert.pem`（不认 `--origincert`），
-  Argo 用临时 HOME 隔离登录进程，成功后搬到 `/etc/argo/cert.pem` 并清理临时目录；
+  Argo 用临时 HOME 隔离登录进程，成功后搬到 `/root/catmi/argo/etc/cert.pem` 并清理临时目录；
   `cloudflared tunnel create` 会再为每条隧道生成独立 credentials JSON（0600），
   运行隧道时用的是 `--credentials-file <uuid>.json`，不是每次运行都读 cert.pem。
 - `tunnel login` 是**非阻塞**的：`--json` 先返回授权 URL（`state:"waiting"`），后台 worker 等回调；
   `tunnel login --status --json` 轮询 `waiting|done|failed|expired`。超时（默认 300s）→ `expired` + 退出码 6；
   失败/超时都**不会**谎报成功，状态文件写原因。
-- 状态文件 `/var/lib/argo/login.json`（0600），只记 URL / cert 路径 / account / zone / 时间 / 状态；
+- 状态文件 `/root/catmi/argo/state/login.json`（0600），只记 URL / cert 路径 / account / zone / 时间 / 状态；
   **不写 cert 内容、私钥、apiToken 或 tunnel token**。授权 URL 本身含一次性回调参数，按敏感链接对待。
 - cert 内容只在 cloudflared 进程内使用；Argo 只在需要时用 `base64 -d` 读 `ARGO TUNNEL TOKEN` 里的
   `accountID` / `zoneID`（回执用），不输出 `apiToken`。
-- 安全注意：cert.pem 与 credentials JSON 都是 0600，`/etc/argo` 与 `/var/lib/argo` 是 0750；
+- 安全注意：cert.pem 与 credentials JSON 都是 0600，`/root/catmi/argo/etc` 与 `/root/catmi/argo/state` 是 0750；
   不要把 cert/credentials 打进日志、聊天或 Git；泄露后到 Cloudflare 吊销隧道并重新登录。
 
 ## 安全设计
 
-- 隧道 token 只落在 `/etc/argo/token.env`（权限 0600），由 systemd 的 `EnvironmentFile` 读入环境变量
+- 隧道 token 只落在 `/root/catmi/argo/etc/token.env`（权限 0600），由 systemd 的 `EnvironmentFile` 读入环境变量
   `TUNNEL_TOKEN`：不进 argv、不进 unit 文件、不进日志；
 - 网页授权的 `cert.pem` 与 named 隧道的 credentials JSON 都是 0600；`login.json` 也是 0600；
-- 状态与快照在 `/var/lib/argo/`；卸载（`install.sh --uninstall`）会清理 unit 与 timer，不动 `/var/lib/argo` 里的历史。
+- 状态与快照在 `/root/catmi/argo/state/`；卸载（`install.sh --uninstall`）会清理 unit 与 timer，不动 `/root/catmi/argo/state` 里的历史。
 
 ## 布局
 

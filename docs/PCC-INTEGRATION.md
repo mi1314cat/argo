@@ -8,7 +8,7 @@
 
 ## 1. 铁律
 
-1. PCC **只**通过 `kctl.sh <cmd> --json` 与 argo 对话；不读 `/var/lib/argo/*`、不猜能力、不替 argo 改配置。
+1. PCC **只**通过 `kctl.sh <cmd> --json` 与 argo 对话；不读 `/root/catmi/argo/state/*`、不猜能力、不替 argo 改配置。
 2. `capabilities` 的 `supported` 必须是真实判据（没装 cloudflared 就是 `false` + `reason`）。
 3. 域名只有一处真源：`argo`。PCC 展示它、把它同步进订阅链路，但**不自己存一份**。
 4. 一次调用只读一行 JSON（`--json` 模式下 stdout 只有一行；诊断全部在 stderr）。
@@ -65,7 +65,7 @@
     "tunnel.start":  {"supported": true, "since": 1, "modes": ["quick","named"],
                       "named_ready": true, "requires": ["cloudflared","supervisor"]},
     "tunnel.login":  {"supported": true, "since": 3, "default_timeout": 300,
-                      "cert": "/etc/argo/cert.pem", "state_file": "/var/lib/argo/login.json",
+                      "cert": "/root/catmi/argo/etc/cert.pem", "state_file": "/root/catmi/argo/state/login.json",
                       "logged_in": true, "state": "done", "nonblocking": true, "requires": ["cloudflared"]},
     "tunnel.create": {"supported": true, "since": 3, "idempotent": true,
                       "requires": ["cloudflared","cert.pem"], "routes_dns": true,
@@ -174,7 +174,7 @@ argo **不生成订阅正文**。`sync` 做的是"把域名这个事实原子地
    成功后把该行的 `synced_domain` 更新为当前域名（幂等：域名没变不会重复调）。
    失败 → 当前节点记 `sync_failed`，已改成功的节点**尽力回退**到上一个域名，快照不推进，
    `status.stale=true` + `status.sync.failed=true` + 失败原因，退出码 1；
-1. 写 `/var/lib/argo/subscription/argo-domain.json`：
+1. 写 `/root/catmi/argo/state/subscription/argo-domain.json`：
 
 ```json
 {"schema":1,"project":"argo","target":"pcc-subscription",
@@ -184,7 +184,7 @@ argo **不生成订阅正文**。`sync` 做的是"把域名这个事实原子地
  "updated_at":"2026-12-09T10:00:00Z"}
 ```
 
-2. 若配置了 `SYNC_HOOK`（`/etc/argo/argo.conf`），再执行它一次，域名通过
+2. 若配置了 `SYNC_HOOK`（`/root/catmi/argo/etc/argo.conf`），再执行它一次，域名通过
    `{domain}` 占位符或环境变量 `ARGO_DOMAIN` 传入。典型配置：
 
 ```conf
@@ -243,10 +243,10 @@ argo 的默认动作：**不自动启动 quick**（装完是 `intent=stopped`，
 
 **默认走文件，hook 可选**：
 
-1. 默认：`tunnel sync` 原子写 `/var/lib/argo/subscription/argo-domain.json`
+1. 默认：`tunnel sync` 原子写 `/root/catmi/argo/state/subscription/argo-domain.json`
    （`{"domain": "...", "tunnel": "quick|named", "ts": ..., "prev": "..."}`）；
    消费方（PCC 或内核同步脚本）读这个文件即可，**argo 不依赖 PCC 内部实现**；
-2. 可选：`SYNC_HOOK=/path/to/cmd`（环境变量或 `/etc/argo/argo.env`）——存在时先写文件、再执行 hook，
+2. 可选：`SYNC_HOOK=/path/to/cmd`（环境变量或 `/root/catmi/argo/etc/argo.env`）——存在时先写文件、再执行 hook，
     hook 失败按"sync 失败"处理并回滚到 `.prev`；
 3. 幂等：同一域名重复 sync → `changed:false`，不写文件、不调 hook。
 
@@ -453,9 +453,9 @@ PCC 只按退出码分支即可，不要自己拼 ingress 文件。
 同时维护两个"一次拿全"的文件：
 
 ```
-/var/lib/argo/links.json                        # 挂载关系（物化视图）
-/var/lib/argo/subscription/tunnels.json         # 所有隧道 + 当前域名 + 同步时间
-/var/lib/argo/tunnels/<t>/subscription/argo-domain.json   # 每条命名隧道自己的域名快照
+/root/catmi/argo/state/links.json                        # 挂载关系（物化视图）
+/root/catmi/argo/state/subscription/tunnels.json         # 所有隧道 + 当前域名 + 同步时间
+/root/catmi/argo/state/tunnels/<t>/subscription/argo-domain.json   # 每条命名隧道自己的域名快照
 ```
 
 ### 10.5 能力声明（PCC 按能力开关 UI，不要猜）
@@ -468,15 +468,15 @@ PCC 只按退出码分支即可，不要自己拼 ingress 文件。
 "tunnel.route.static":{"supported":true,"since":2,"default":false,
                     "modes":["http_status:404","http://127.0.0.1:<port>"]}
 "tunnel.links":    {"supported":true,"since":2,"kinds":["kernel-node","local-service"],
-                    "path":"/var/lib/argo/links.json"}
+                    "path":"/root/catmi/argo/state/links.json"}
 "tunnel.attach":   {"…":"…","kinds":["kernel-node","local-service"]}
 "tunnel.start":    {"…":"…","name":true,"default_name":"default","named_only_for_multi":true}
 ```
 
 ### 10.6 机器事实（PCC 不用知道，但排障要知道）
 
-- 命名隧道：`/var/lib/argo/tunnels/<name>/{state.env,routes.list,links 不在此,subscription/,…}`
-  与 `/etc/argo/tunnels/<name>/{argo.conf,token.env(0600),ingress.yml}`；
+- 命名隧道：`/root/catmi/argo/state/tunnels/<name>/{state.env,routes.list,links 不在此,subscription/,…}`
+  与 `/root/catmi/argo/etc/tunnels/<name>/{argo.conf,token.env(0600),ingress.yml}`；
 - 单元：default `argo-tunnel.service`；命名 `argo-tunnel@<name>.service`（模板单元）；
 - `health` 默认仍只查 default；`health --all` 逐条（cron/PCC 定时均可）；
 - `ARGO_TUNNEL_NAME=<name>` 是子进程（`argo-run` / `supervise.sh`）唯一的作用域入口。
@@ -488,7 +488,7 @@ PCC 只按退出码分支即可，不要自己拼 ingress 文件。
 | | API token（手动配） | 网页登录（cert.pem） |
 |---|---|---|
 | 流程 | 用户在 Cloudflare 面板建隧道、配 ingress、复制 token | 浏览器打开 Argo 给的链接登录一次；Argo 用账号证书调 `cloudflared tunnel create` + `route dns` |
-| 凭据 | `/etc/argo/token.env`（0600） | `/etc/argo/cert.pem`（0600，账号级）+ 每条隧道 credentials JSON（0600） |
+| 凭据 | `/root/catmi/argo/etc/token.env`（0600） | `/root/catmi/argo/etc/cert.pem`（0600，账号级）+ 每条隧道 credentials JSON（0600） |
 | ingress | Cloudflare 侧（remote），本地 `ingress.yml` 不使用 | Argo 本地 `ingress.yml` + credentials（local） |
 | 适用 | 已在面板管理；只有 token | 想少手配、让 Argo 管本地路由；需要长期稳定域名 |
 
@@ -498,7 +498,7 @@ PCC 只按退出码分支即可，不要自己拼 ingress 文件。
 {"ok":true,"code":"OK","message":"等待浏览器授权","data":{
   "state":"waiting",
   "url":"https://dash.cloudflare.com/argotunnel?aud=&callback=https%3A%2F%2Flogin.cloudflareaccess.org%2F…",
-  "cert":"/etc/argo/cert.pem",
+  "cert":"/root/catmi/argo/etc/cert.pem",
   "account":null,"zone":null,"reason":null,"message":null,
   "started_at":"2026-12-15T10:00:00Z","expires_at":"2026-12-15T10:05:00Z",
   "expires_in":299,"timeout_s":300,"pid":1234,"validated":false},
@@ -506,7 +506,7 @@ PCC 只按退出码分支即可，不要自己拼 ingress 文件。
 ```
 
 - `--json` 在拿到授权链接后**立即**返回（`state=waiting`），后台 worker 继续等浏览器回调；
-- `--timeout` 默认 300s；`--force` 结束旧 worker 重新开；`--origincert` 默认 `/etc/argo/cert.pem`；
+- `--timeout` 默认 300s；`--force` 结束旧 worker 重新开；`--origincert` 默认 `/root/catmi/argo/etc/cert.pem`；
 - 轮询：`kctl.sh tunnel login --status --json`。状态机与退出码：
 
 | state | 含义 | `--status` 退出码 | 说明 |
@@ -519,7 +519,7 @@ PCC 只按退出码分支即可，不要自己拼 ingress 文件。
 
 - **不会假装成功**：只有 cert 存在、能解析出 `accountID/zoneID`、且 `cloudflared tunnel list` 成功才写 `done`；
   任何一步失败都写 `failed`/`expired` + `reason`，PCC 按上表分支即可。
-- 状态文件 `/var/lib/argo/login.json`（0600）；日志 `/var/lib/argo/login.log`（0600）。
+- 状态文件 `/root/catmi/argo/state/login.json`（0600）；日志 `/root/catmi/argo/state/login.log`（0600）。
   **不含 cert 内容、私钥、apiToken、tunnel token**；`account`/`zone` 是证书里的 ID，不是密钥。
 - 定时器/PCC 都不要反复调 `tunnel login` 发新链接：先查 `--status`，`waiting` 就直接展示已有 `url`。
 
@@ -528,12 +528,12 @@ PCC 只按退出码分支即可，不要自己拼 ingress 文件。
 ```json
 {"ok":true,"code":"OK","message":"named tunnel ready","data":{
   "created":true,"reused":false,"name":"home","tunnel_id":"<uuid>",
-  "hostname":"tunnel.example.com","cert":"/etc/argo/cert.pem",
-  "creds":"/etc/argo/tunnels/home/<uuid>.json","token_fallback":false,
+  "hostname":"tunnel.example.com","cert":"/root/catmi/argo/etc/cert.pem",
+  "creds":"/root/catmi/argo/etc/tunnels/home/<uuid>.json","token_fallback":false,
   "account":"<account-id>","zone":"<zone-id>",
   "origin":{"port":8080,"proto":"http","host":"127.0.0.1"},
-  "config":"/etc/argo/tunnels/home/argo.conf",
-  "ingress":"/etc/argo/tunnels/home/ingress.yml","route":true},
+  "config":"/root/catmi/argo/etc/tunnels/home/argo.conf",
+  "ingress":"/root/catmi/argo/etc/tunnels/home/ingress.yml","route":true},
   "meta":{"schema":1,"project":"argo"}}
 ```
 
@@ -553,7 +553,7 @@ PCC 只按退出码分支即可，不要自己拼 ingress 文件。
 ### 11.3 安全注意（PCC 必须照做）
 
 - 不要把 `cert` 路径以外的东西渲染/回传：cert 内容、credentials JSON、token、apiToken 都不在回执里；
-  PCC 也不要读取 `/etc/argo/cert.pem` 或 credentials 文件。
+  PCC 也不要读取 `/root/catmi/argo/etc/cert.pem` 或 credentials 文件。
 - 展示授权链接时提示"这是一次性授权链接，请本人在浏览器打开"；处理完后不要把它写进日志/聊天/工单。
 - `cert.pem`、credentials、`token.env` 都是 0600；如果怀疑泄露，到 Cloudflare 侧吊销该隧道并重新
   `tunnel login` + `tunnel create`。

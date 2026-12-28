@@ -8,7 +8,7 @@
 
 ARGO_PROJECT="argo"
 ARGO_SCHEMA=1
-ARGO_VERSION="0.2.0"
+ARGO_VERSION="0.3.0"
 
 # ---- 退出码（契约 §2） ----
 ARGO_E_OK=0
@@ -21,10 +21,20 @@ ARGO_E_TIMEOUT=6
 ARGO_CODE_DIR="${ARGO_CODE_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 
 # ---- 安装根 / 配置 / 状态 ----
-ARGO_PREFIX="${ARGO_PREFIX:-/opt/argo}"
+# 统一布局（/root/catmi 方案）：默认根 CATMI_ROOT=/root/catmi，
+# 本项目全部落在 $CATMI_ROOT/argo/{代码,etc,state}；systemd 单元仍在
+# /etc/systemd/system。旧路径 /opt/argo、/etc/argo、/var/lib/argo 由
+# install.sh 迁移后留软链兼容（cert/token/login 原样搬移，不丢登录态）。
+# 覆盖优先级：ARGO_PREFIX/ARGO_ETC_DIR/ARGO_STATE_DIR > CATMI_ROOT > 默认。
+CATMI_ROOT="${CATMI_ROOT:-/root/catmi}"
+ARGO_PREFIX="${ARGO_PREFIX:-$CATMI_ROOT/argo}"
 # BASE = 全局根（links、隧道注册表都挂在这里）
-ARGO_ETC_BASE="${ARGO_ETC_DIR:-/etc/argo}"
-ARGO_STATE_BASE="${ARGO_STATE_DIR:-/var/lib/argo}"
+ARGO_ETC_BASE="${ARGO_ETC_DIR:-$ARGO_PREFIX/etc}"
+ARGO_STATE_BASE="${ARGO_STATE_DIR:-$ARGO_PREFIX/state}"
+# 旧布局路径（迁移源 + 软链兼容点；测试可覆盖到临时树）
+ARGO_LEGACY_PREFIX="${ARGO_LEGACY_PREFIX:-/opt/argo}"
+ARGO_LEGACY_ETC="${ARGO_LEGACY_ETC:-/etc/argo}"
+ARGO_LEGACY_STATE="${ARGO_LEGACY_STATE:-/var/lib/argo}"
 
 # ---- 多隧道作用域（见 handoff/design-2026-12-09/ARGO-MULTI-TUNNEL.md） ----
 # 默认隧道（name=default）沿用旧的扁平路径，旧调用方/旧状态目录 100% 兼容；
@@ -91,7 +101,8 @@ ARGO_DEF_ATTACH_PORT="443"
 # 内核 set-endpoint 契约调用的超时（秒）
 ARGO_KERNEL_TIMEOUT="${ARGO_KERNEL_TIMEOUT:-20}"
 
-export ARGO_PROJECT ARGO_SCHEMA ARGO_VERSION ARGO_PREFIX ARGO_ETC ARGO_STATE \
+export ARGO_PROJECT ARGO_SCHEMA ARGO_VERSION CATMI_ROOT ARGO_PREFIX ARGO_ETC ARGO_STATE \
+       ARGO_LEGACY_PREFIX ARGO_LEGACY_ETC ARGO_LEGACY_STATE \
        ARGO_ETC_BASE ARGO_STATE_BASE ARGO_TUNNEL_NAME ARGO_TUNNELS_DIR ARGO_TUNNELS_INDEX \
        ARGO_LINKS_LIST ARGO_LINKS_FILE ARGO_ROUTES_FILE ARGO_INGRESS_FILE \
        ARGO_CONF ARGO_TOKEN_ENV ARGO_UNIT ARGO_HEALTH_SVC ARGO_HEALTH_TIMER ARGO_SYSTEMD_DIR \

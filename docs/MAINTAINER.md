@@ -24,10 +24,10 @@
 ## 2. 四条不能破的规矩
 
 1. **面板不许直接读写状态文件**：`panel/menu.sh` 里只能出现 `"$KCTL" … --json`。
-   一旦面板自己 `cat /var/lib/argo/state.env`，两个入口就开始漂移了。
+   一旦面板自己 `cat /root/catmi/argo/state/state.env`，两个入口就开始漂移了。
    要看隧道日志就调 `kctl.sh logs --name <t> --lines N --json`（本命令只读 `cloudflared.log`，
    且解析后必须仍在状态目录内），**不许**在面板里 `tail`/`grep` 状态目录。
-2. **token 不许进 argv、不许进 unit 文件、不许进 journal**：只落 `/etc/argo/token.env`（0600），
+2. **token 不许进 argv、不许进 unit 文件、不许进 journal**：只落 `/root/catmi/argo/etc/token.env`（0600），
    由 `EnvironmentFile` / `run.sh` 读进环境变量 `TUNNEL_TOKEN`。
    （历史 `token_panel.sh` 把 token 写进 `ExecStart=`，`systemctl cat` 就能看到，别重犯。）
 3. **`--json` 模式 stdout 只能有一行**：任何调试输出必须走 stderr 或 `$ARGO_STATE/kctl.log`。
@@ -90,7 +90,7 @@
 
 ### 3.6 删除/卸载
 
-`install.sh --uninstall`（保留 `/etc/argo` 与状态）与 `--purge`（全删）。
+`install.sh --uninstall`（保留 `/root/catmi/argo/etc` 与状态）与 `--purge`（全删）。
 卸载后必须 `pgrep -af cloudflared` 为空——`argo_kill_leftovers` 兜底，但**别用 `pkill cloudflared`
 这种全局模式**（会误杀别的 cloudflared）。
 
@@ -104,7 +104,7 @@
 | 每命令 fork 太多 | 慢机器上 `status` 要几秒 | 键值读写走纯 bash（`argo_kv_get/set`），`jesc` 不用 `tr`；新代码别在循环里 `$(...)` |
 | journal 无限长 | 磁盘涨、`journal --limit` 变慢 | `journal_rotate` 每次 append 后裁剪到 `ARGO_JOURNAL_KEEP`（默认 200） |
 | `systemctl` 存在但没有 systemd | 单元写完不生效 | `argo_systemd_ok` 用 `systemctl show-environment` 探 bus，不可达就退化为 nohup 守护 |
-| quick 端口写死 | 多实例互踩 | 端口来自 `--port` / `argo.conf PORT`，`/etc/argo` 与 `/var/lib/argo` 都可被 `ARGO_ETC_DIR`/`ARGO_STATE_DIR` 覆盖 |
+| quick 端口写死 | 多实例互踩 | 端口来自 `--port` / `argo.conf PORT`，`/root/catmi/argo/etc` 与 `/root/catmi/argo/state` 都可被 `ARGO_ETC_DIR`/`ARGO_STATE_DIR` 覆盖 |
 | 回写失败后"已改节点"没退回 | 一半节点新域名、一半旧域名，客户端部分不通 | `attach_sync_pending` 失败时对已成功节点调 `set-endpoint` 回上一个域名 |
 | 回退没更新 attachments | 下次 sync 以为该节点已是新域名而跳过，永久不一致 | 回退成功后必须 `attach_mark_synced`（这里踩过） |
 | 先写快照再回写节点 | 节点失败时订阅已推进，客户端拿到坏域名 | 顺序固定：节点 → 快照 → hook；失败时快照停在上一个域名 |
@@ -136,7 +136,7 @@ bash install.sh --yes --dry-run
 
 ## 6. 发布
 
-1. 提交前确认没有把 `/etc/argo/token.env`、`/var/lib/argo/*` 或任何运行期凭据带进仓库；
+1. 提交前确认没有把 `/root/catmi/argo/etc/token.env`、`/root/catmi/argo/state/*` 或任何运行期凭据带进仓库；
 2. 推 `main`；
 3. PCC 侧 `bash scripts/sync_vendor_kctl.sh` —— argo 的 vendor 是**整目录**（`kctl.sh` + `lib/`），
    只同步 `kctl.sh` 会因为缺 lib 直接跑不起来；
