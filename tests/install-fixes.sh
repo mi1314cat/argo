@@ -116,7 +116,7 @@ case "$cmd" in
   restart|start) start_unit ;;
   stop) stop_unit ;;
   is-active)
-    if [ -f "$pidf" ] && kill -0 "$(cat "$pidf" 2>/dev/null)" 2>/dev/null; then printf 'active\n'; else printf 'inactive\n'; fi ;;
+    if [ -f "$pidf" ] && kill -0 "$(cat "$pidf" 2>/dev/null)" 2>/dev/null; then printf 'active\n'; else printf 'inactive\n'; exit 3; fi ;;
   is-enabled) printf 'enabled\n' ;;
   show) printf 'MainPID=%s\n' "$(cat "$pidf" 2>/dev/null || echo 0)" ;;
   show-environment|daemon-reload|enable|disable|try-restart|reload) : ;;
@@ -295,9 +295,9 @@ check "install.sh 认 --purge（帮助里列出）" "ins --help | grep -q -- '--
 ins --purge >/dev/null 2>&1; chkrc "只给 --purge 不给 --uninstall → 退出码 2" "$?" 2
 : >"$SYSTEMCTL_LOG"
 ins --yes --no-start >/dev/null 2>&1; chkrc "--no-start 重装退出码 0" "$?" 0
-check "--no-start 时单元被 disable（不是无声无息）" \
-  "grep -qx 'disable argo-tunnel.service' \"$SYSTEMCTL_LOG\""
-check "--no-start 时不 restart 单元" "! grep -qx 'restart argo-tunnel.service' \"$SYSTEMCTL_LOG\""
+check "--no-start 更新保留运行中隧道（restart 加载新代码，不 disable 杀隧道）" \
+  "grep -qx 'restart argo-tunnel.service' \"$SYSTEMCTL_LOG\" && ! grep -qx 'disable argo-tunnel.service' \"$SYSTEMCTL_LOG\""
+check "--no-start 时 health timer 保持 enable" "grep -q 'enable argo-health.timer' \"$SYSTEMCTL_LOG\""
 
 : >"$SYSTEMCTL_LOG"
 ins --yes >/dev/null 2>&1; chkrc "install.sh --yes（start=1）退出码 0" "$?" 0

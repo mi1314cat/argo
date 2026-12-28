@@ -180,6 +180,19 @@ tunnel_start() {
         stored_token=$(token_load)
         [ -n "$stored_token" ] && ARGO_TOKEN="$stored_token"
       fi
+      # token 格式先验：明显残缺/截断的 token 在停旧进程之前就拒绝，
+      # 绝不让坏配置杀掉正在跑的旧隧道（CF tunnel token 为长 base64 串）。
+      if [ -n "${ARGO_TOKEN:-}" ]; then
+        case "$ARGO_TOKEN" in
+          *[!A-Za-z0-9+/=_-]*)
+            ARGO_OUT_DATA="{\"field\":\"token\",\"hint\":\"token 含非法字符，疑似截断/粘贴不完整，已拒绝且未动旧隧道\"}"
+            return 2 ;;
+        esac
+        if [ "${#ARGO_TOKEN}" -lt 50 ]; then
+          ARGO_OUT_DATA="{\"field\":\"token\",\"hint\":\"token 过短（${#ARGO_TOKEN} 字符），疑似截断，已拒绝且未动旧隧道\"}"
+          return 2
+        fi
+      fi
       if [ -z "${ARGO_TOKEN:-}" ] && { [ -z "${ARGO_CREDS:-}" ] || [ ! -f "${ARGO_CREDS:-/nonexistent}" ]; }; then
         ARGO_OUT_DATA="{\"field\":\"token|creds\",\"hint\":\"named 隧道需要 --token/--creds，或先 kctl.sh tunnel create --name <t> --hostname <h>\"}"
         return 2
@@ -237,8 +250,31 @@ tunnel_start() {
     return 3
   fi
 
+  # ---- 快照旧配置：新配置起不来时回滚恢复旧隧道，不杀旧进程了事 ----
+  local _was_running=0 _snap=""
+  tunnel_running | grep -q 1 && _was_running=1
+  _snap=$(mktemp -d "${ARGO_STATE:-/tmp}/.start-rollback.XXXXXX" 2>/dev/null || mktemp -d)
+  if [ -n "$_snap" ]; then
+    for _f in "$ARGO_CONF" "$ARGO_TOKEN_ENV" "$ARGO_STATE_FILE"; do
+      if [ -f "$_f" ]; then cp -a "$_f" "$_snap/$(basename "$_f")" 2>/dev/null || true
+      else : >"$_snap/$(basename "$_f").absent"; fi
+    done
+  fi
+  # 回滚闭包（用全局变量传参，sh 无闭包）：恢复快照并按原状态拉起
+  _argo_start_rollback() {
+    sup_stop >/dev/null 2>&1 || true
+    if [ -n "$_snap" ] && [ -d "$_snap" ]; then
+      for _f in "$ARGO_CONF" "$ARGO_TOKEN_ENV" "$ARGO_STATE_FILE"; do
+        if [ -f "$_snap/$(basename "$_f").absent" ]; then rm -f "$_f" 2>/dev/null || true
+        elif [ -f "$_snap/$(basename "$_f")" ]; then cp -a "$_snap/$(basename "$_f")" "$_f" 2>/dev/null || true; fi
+      done
+      rm -rf "$_snap"
+    fi
+    if [ "$_was_running" = "1" ]; then sup_start >/dev/null 2>&1 || true; fi
+  }
+
   # ---- 落配置（先停旧进程，避免两个 cloudflared 抢同一个 quick 隧道）----
-  tunnel_running | grep -q 1 && sup_stop
+  [ "$_was_running" = "1" ] && sup_stop
 
   conf_set MODE "$mode"
   conf_set PORT "$port"
@@ -300,6 +336,7 @@ tunnel_start() {
       # domain_age_s 必须从**新域名首次出现**的时间算（domain_record 已写 DOMAIN_AT）；
       # 这里只在新域名上再对齐一次，域名没变时不重置年龄（否则 age 永远是 0）。
       [ "$changed" = "1" ] && state_set DOMAIN_AT "$(argo_utc)"
+      [ -n "$_snap" ] && rm -rf "$_snap"
       journal_add "domain_obtained" "OK" "quick tunnel ready" "" "$domain"
       # 首次拿到或变更 → 立刻回写一次订阅 + 已挂载节点/服务（契约 §4.2）
       ARGO_SYNC_QUIET=1 tunnel_sync >/dev/null 2>&1 && sync_ok=1
@@ -337,6 +374,13 @@ tunnel_start() {
         journal_add "start_failed" "DOMAIN_TIMEOUT" "quick tunnel gave no domain in ${timeout}s"
         last_error_set "DOMAIN_TIMEOUT" "quick tunnel gave no domain in ${timeout}s"
     fi
+    # 旧隧道在跑时新 quick 失败 → 回滚恢复旧隧道，不留 crash-loop 占位
+    if [ "$_was_running" = "1" ]; then
+      _argo_start_rollback
+      ARGO_OUT_DATA=$(printf '{"mode":"quick","running":true,"rolled_back":true,"domain":"","reason":"quick 未拿到域名，已回滚恢复旧隧道"}')
+      return 6
+    fi
+    [ -n "$_snap" ] && rm -rf "$_snap"
     local _no_domain_hint="守护在跑，域名未出；health 定时器会继续重试"
     [ "$_429" -eq 1 ] && _no_domain_hint="被 Cloudflare 限流（429），等窗口过去或改用 named 隧道"
     ARGO_OUT_DATA=$(printf '{"mode":"quick","running":true,"supervisor":%s,"domain":"","port":%s,"origin":{"port":%s,"proto":%s,"host":%s,"url":%s},"hint":%s}' \
@@ -346,6 +390,26 @@ tunnel_start() {
     return 6
   fi
 
+  # named 真连校验：等 cloudflared 注册成功才报成功；坏 token/坏凭据
+  # 会快速 fatal 或 crash-loop，此时回滚旧配置并恢复旧隧道，绝不假成功。
+  local _reg=0 _fatal=0 _wi=0 _wmax=30
+  [ "$timeout" -lt "$_wmax" ] 2>/dev/null && _wmax="$timeout"
+  [ "$_wmax" -lt 10 ] && _wmax=10
+  while [ "$_wi" -lt "$_wmax" ]; do
+    if [ -f "$ARGO_CF_LOG" ]; then
+      if tail -c "+$((_logoff + 1))" "$ARGO_CF_LOG" 2>/dev/null | grep -q "Registered tunnel connection"; then _reg=1; break; fi
+      if tail -c "+$((_logoff + 1))" "$ARGO_CF_LOG" 2>/dev/null | grep -qiE "invalid tunnel secret|failed to unmarshal|unauthorized|invalid credentials|tunnel token.*invalid|error unmarshaling"; then _fatal=1; break; fi
+    fi
+    sleep 1; _wi=$((_wi + 1))
+  done
+  if [ "$_reg" != "1" ]; then
+    journal_add "start_failed" "NAMED_NOT_REGISTERED" "named tunnel 未注册成功（fatal=$_fatal），回滚旧配置"
+    last_error_set "NAMED_NOT_REGISTERED" "named 隧道未注册成功（token/凭据可能无效），已回滚到启动前配置"
+    _argo_start_rollback
+    ARGO_OUT_DATA=$(printf '{"mode":"named","running":%s,"rolled_back":true,"reason":"named tunnel 未注册成功，已回滚旧配置","fatal":%s}'       "$(jbool "$_was_running")" "$(jbool "$_fatal")")
+    return 1
+  fi
+  [ -n "$_snap" ] && rm -rf "$_snap"
   # named：域名稳定，取配置值（可为空——dashboard 里配的 ingress 我们看不到）
   domain=$(conf_get DOMAIN "")
   if domain_valid "$domain"; then

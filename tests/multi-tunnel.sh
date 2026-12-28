@@ -79,6 +79,7 @@ if [ "\${1:-}" = "--version" ]; then echo "cloudflared version 2099.1.0 (fake-mu
 if [ -n "\${FAKE_DOMAIN:-}" ]; then
   echo "2026-01-01T00:00:00Z INF |  https://\$FAKE_DOMAIN  |"
 fi
+echo "2026-01-01T00:00:01Z INF Registered tunnel connection connIndex=0 location=fake"
 trap 'exit 0' TERM
 while :; do sleep 1; done
 FAKE
@@ -137,12 +138,12 @@ check "status 未启动 running=false（旧字段不变）" "printf '%s' \"\$j\"
 
 # ============================================================
 echo "== 2 起两条命名隧道（一个名字 = 一个进程 = 一条隧道） =="
-j=$(KC tunnel start --name t-a --tunnel named --token dummy-a --domain a.example.com \
+j=$(KC tunnel start --name t-a --tunnel named --token dummy-a-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA --domain a.example.com \
       --origin-port 19001 --timeout 10 --json); rc=$?
 chkjson "start t-a" "$j"; chkrc "start t-a 退出码 0" "$rc" 0
 check "start t-a 回显 name=t-a" "printf '%s' \"\$j\" | grep -q '\"name\":\"t-a\"'"
 check "start t-a 域名来自 --domain" "printf '%s' \"\$j\" | grep -q '\"domain\":\"a.example.com\"'"
-j=$(KC tunnel start --name t-b --tunnel named --token dummy-b --domain b.example.com \
+j=$(KC tunnel start --name t-b --tunnel named --token dummy-b-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB --domain b.example.com \
       --origin-port 19002 --timeout 10 --json); rc=$?
 chkrc "start t-b 退出码 0" "$rc" 0
 j=$(KC tunnels list --json); chkjson "tunnels list（两条）" "$j"
@@ -251,7 +252,7 @@ KC tunnel attach --name t-a --node n1 --project hysteria2 --json >/dev/null 2>&1
 # ============================================================
 echo "== 5 域名变更 → 内核 set-endpoint，local-service 只更 links =="
 : >"$KLOG"
-j=$(KC tunnel start --name t-a --tunnel named --token dummy-a --domain a2.example.com \
+j=$(KC tunnel start --name t-a --tunnel named --token dummy-a-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA --domain a2.example.com \
       --origin-port 19001 --timeout 10 --json); rc=$?
 chkrc "同名隧道换域名重启退出码 0" "$rc" 0
 check "内核节点已回写到 a2" \
@@ -280,7 +281,7 @@ check "幂等 sync 不再调内核（仍 1 次）" "[ \"\$(grep -c 'set-endpoint
 echo "== 5c 内核回写失败：links 报 failed，快照不推进 =="
 : >"$KLOG"
 KFAIL_NODE=node1
-j=$(KC tunnel start --name t-a --tunnel named --token dummy-a --domain a3.example.com \
+j=$(KC tunnel start --name t-a --tunnel named --token dummy-a-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA --domain a3.example.com \
       --origin-port 19001 --timeout 10 --json); rc=$?
 chkrc "内核拒绝时 start 仍成功（守护在跑）" "$rc" 0
 j=$(KC tunnel sync --name t-a --json); rc=$?

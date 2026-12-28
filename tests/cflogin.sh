@@ -176,7 +176,8 @@ case "$sub" in
     exit 0
     ;;
   run)
-    trap 'exit 0' TERM TERM INT
+    echo "2026-01-01T00:00:01Z INF Registered tunnel connection connIndex=0 location=fake"
+trap 'exit 0' TERM TERM INT
     while :; do sleep 1; done
     ;;
 esac

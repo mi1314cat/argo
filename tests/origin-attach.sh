@@ -77,6 +77,7 @@ cat >"$FAKE_CF" <<FAKE
 if [ "\${1:-}" = "--version" ]; then echo "cloudflared version 2099.1.0 (fake-origin)"; exit 0; fi
 echo "2026-01-01T00:00:00Z INF Requesting new quick Tunnel on trycloudflare.com..."
 echo "2026-01-01T00:00:00Z INF |  https://\$FAKE_DOMAIN  |"
+echo "2026-01-01T00:00:01Z INF Registered tunnel connection connIndex=0 location=fake"
 trap 'exit 0' TERM
 while :; do sleep 1; done
 FAKE
@@ -163,7 +164,7 @@ KC "$TMP/s1" tunnel start --tunnel quick --origin-port 18080 --origin-host 'bad 
 chkrc "含空白的 --origin-host → 退出码 2" "$rc" 2
 
 echo "== 4 ① named 隧道也支持 --origin-port（本地 ingress 覆盖）=="
-j=$(KC "$TMP/s2" tunnel start --tunnel named --token dummy-token \
+j=$(KC "$TMP/s2" tunnel start --tunnel named --token dummy-token-CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC \
       --domain tunnel-named.example.com --origin-port 18081 --timeout 5 --json)
 chkjson "start named --origin-port" "$j"
 check "named start data.domain=tunnel-named.example.com" "printf '%s' \"\$j\" | grep -q '\"domain\":\"tunnel-named.example.com\"'"

@@ -505,12 +505,25 @@ if [ "$DRY_RUN" != "1" ]; then
       say "   已 enable $ARGO_UNIT；尚未配置 MODE（用 kctl.sh tunnel start --tunnel quick|named）"
     fi
   else
-    if argo_systemd_ok; then
-      systemctl disable "$ARGO_UNIT" >/dev/null 2>&1 || true
+    # --no-start = 不新启动，不是停掉已在跑的：更新时保留运行中隧道与
+    # health timer（旧版 tunnel stop 会连带禁用 health timer 且杀隧道）。
+    if argo_systemd_ok && systemctl is-active --quiet "$ARGO_UNIT" 2>/dev/null; then
+      systemctl restart "$ARGO_UNIT" >/dev/null 2>&1 || say "   warning: 重启运行中隧道失败"
+      systemctl enable "$ARGO_HEALTH_TIMER" >/dev/null 2>&1 || true
+      systemctl start "$ARGO_HEALTH_TIMER" >/dev/null 2>&1 || true
+      say "   只装不新启（--no-start）：已保留运行中隧道（已重启加载新代码）与 health timer"
+    else
+      if argo_systemd_ok; then
+        systemctl disable "$ARGO_UNIT" >/dev/null 2>&1 || true
+      fi
+      ARGO_STATE_DIR="$ARGO_STATE" "$ARGO_PREFIX/kctl.sh" tunnel stop --json >/dev/null 2>&1 || true
+      # health timer 独立于隧道启停：恢复 enable+active，不被 stop 连带禁用
+      if argo_systemd_ok; then
+        systemctl enable "$ARGO_HEALTH_TIMER" >/dev/null 2>&1 || true
+        systemctl start "$ARGO_HEALTH_TIMER" >/dev/null 2>&1 || true
+      fi
+      say "   只装不启（--no-start）：$ARGO_UNIT 已落盘但不 enable、不启动（health timer 保持）"
     fi
-    # intent=stopped：保证 health 定时器不会把刚装好的机器莫名拉起
-    ARGO_STATE_DIR="$ARGO_STATE" "$ARGO_PREFIX/kctl.sh" tunnel stop --json >/dev/null 2>&1 || true
-    say "   只装不启（--no-start）：$ARGO_UNIT 已落盘但不 enable、不启动"
   fi
 fi
 
