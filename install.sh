@@ -158,7 +158,15 @@ do_uninstall() {
   fi
 
   step "删除代码"
-  if [ "$DRY_RUN" != "1" ]; then rm -rf "$ARGO_PREFIX"; else say "   [dry-run] rm -rf $ARGO_PREFIX"; fi
+  if [ "$DRY_RUN" != "1" ]; then
+    rm -rf "$ARGO_PREFIX"
+    # 快捷方式 symlink 只删指向本安装根的，别误删用户自己的同名命令
+    local _link _target
+    for _link in "$ARGO_BIN_DIR/argo" "$ARGO_BIN_DIR/argo-kctl"; do
+      _target="$(readlink "$_link" 2>/dev/null || true)"
+      case "$_target" in "$ARGO_PREFIX"/*) rm -f "$_link" ;; esac
+    done
+  else say "   [dry-run] rm -rf $ARGO_PREFIX + 删 $ARGO_BIN_DIR/{argo,argo-kctl} 快捷方式"; fi
 
   if [ "$PURGE" = "1" ]; then
     step "删除状态、订阅快照与凭据（--purge）"
