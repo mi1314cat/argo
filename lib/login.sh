@@ -220,7 +220,9 @@ login_zone_name() {
   data=$(printf '%s' "$tok" | base64 -d 2>/dev/null | tr -d '\r\n')
   api=$(printf '%s' "$data" | sed -n 's/.*"apiToken"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
   [ -n "$api" ] || return 1
-  resp=$(curl -fsS --connect-timeout 3 -m 6 -H "Authorization: Bearer $api" "https://api.cloudflare.com/client/v4/zones/$zid" 2>/dev/null) || return 1
+  resp=$(curl -fsS --connect-timeout 3 -m 6 -H "Authorization: Bearer $api" "https://api.cloudflare.com/client/v4/zones/$zid" 2>/dev/null) \
+    || resp=$(curl -fsS --noproxy '*' --connect-timeout 3 -m 6 -H "Authorization: Bearer $api" "https://api.cloudflare.com/client/v4/zones/$zid" 2>/dev/null) \
+    || return 1
   name=$(printf '%s' "$resp" | tr ',' '\n' | sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
   [ -n "$name" ] || return 1
   LOGIN_ZONE_NAME="$name"

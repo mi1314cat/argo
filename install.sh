@@ -24,7 +24,13 @@ SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # 一键入口 bash <(curl -fsSL .../main/install.sh) 只有这一个文件，
 # 同目录没有 lib/。此时先拉整个仓库包，解到临时目录后原样 re-exec
 # （参数与 ARGO_* 环境变量都保留），否则 source lib 必失败。
-if [ ! -f "$SELF_DIR/lib/common.sh" ]; then
+# 从已安装目录运行（面板“安装/更新”走 /opt/argo/install.sh）时本地就是
+# 旧缓存：照装只会把旧文件再装一遍、进程不换新代码（SB 实锤同类）。
+# 除卸载外强制拉远端仓库；ARGO_BOOTSTRAP=1 表示已是拉下来的新副本。
+_argo_from_prefix=0
+[ "$SELF_DIR" = "${ARGO_PREFIX:-/opt/argo}" ] && _argo_from_prefix=1
+case " $* " in *" --uninstall "*) _argo_from_prefix=0 ;; esac
+if [ ! -f "$SELF_DIR/lib/common.sh" ] || [ "$_argo_from_prefix" = "1" ]; then
   if [ "${ARGO_BOOTSTRAP:-}" = "1" ]; then
     echo "install.sh: 拉取仓库后仍找不到 lib/common.sh" >&2; exit 7
   fi
@@ -38,14 +44,18 @@ if [ ! -f "$SELF_DIR/lib/common.sh" ]; then
     "https://ghproxy.net/$_argo_repo/archive/refs/heads/main.tar.gz" \
     "https://gh-proxy.com/$_argo_repo/archive/refs/heads/main.tar.gz"; do
     if command -v curl >/dev/null 2>&1; then
-      curl -fsSL --connect-timeout 8 -m 120 "$_argo_url" -o "$_argo_tmp/repo.tgz" 2>/dev/null || continue
+      curl -fsSL --connect-timeout 8 -m 120 "$_argo_url" -o "$_argo_tmp/repo.tgz" 2>/dev/null \
+        || curl -fsSL --noproxy '*' --connect-timeout 8 -m 120 "$_argo_url" -o "$_argo_tmp/repo.tgz" 2>/dev/null || continue
     elif command -v wget >/dev/null 2>&1; then
-      wget -qO "$_argo_tmp/repo.tgz" --timeout=120 "$_argo_url" 2>/dev/null || continue
+      wget -qO "$_argo_tmp/repo.tgz" --timeout=120 "$_argo_url" 2>/dev/null \
+        || wget -qO "$_argo_tmp/repo.tgz" --no-proxy --timeout=120 "$_argo_url" 2>/dev/null || continue
     else
       echo "install.sh: 需要 curl 或 wget" >&2; exit 7
     fi
     if tar -xzf "$_argo_tmp/repo.tgz" -C "$_argo_tmp" --strip-components=1 2>/dev/null \
-       && [ -f "$_argo_tmp/lib/common.sh" ] && [ -f "$_argo_tmp/install.sh" ]; then
+       && [ -f "$_argo_tmp/lib/common.sh" ] && [ -f "$_argo_tmp/install.sh" ] \
+       && bash -n "$_argo_tmp/install.sh" 2>/dev/null \
+       && bash -n "$_argo_tmp/lib/common.sh" 2>/dev/null; then
       _argo_ok=1; break
     fi
   done
@@ -231,9 +241,12 @@ if [ "$DRY_RUN" != "1" ]; then
   else
     say "   下载 $url"
     if command -v curl >/dev/null 2>&1; then
-      curl -fsSL --max-time 180 -o "$tmpbin" "$url" || { rm -f "$tmpbin"; echo "下载失败" >&2; exit "$ARGO_E_INTERNAL"; }
+      curl -fsSL --max-time 180 -o "$tmpbin" "$url" 2>/dev/null \
+        || curl -fsSL --noproxy '*' --max-time 180 -o "$tmpbin" "$url" \
+        || { rm -f "$tmpbin"; echo "下载失败" >&2; exit "$ARGO_E_INTERNAL"; }
     else
-      wget -qO "$tmpbin" "$url" || { rm -f "$tmpbin"; echo "下载失败" >&2; exit "$ARGO_E_INTERNAL"; }
+      wget -qO "$tmpbin" "$url" 2>/dev/null || wget -qO "$tmpbin" --no-proxy "$url" \
+        || { rm -f "$tmpbin"; echo "下载失败" >&2; exit "$ARGO_E_INTERNAL"; }
     fi
   fi
   chmod 0755 "$tmpbin"
@@ -247,13 +260,20 @@ else
 fi
 
 step "3/6 铺代码（kctl.sh / lib / panel / run 包装）"
+# 启动前校验：源文件齐全且语法过关才动现网；拷贝失败如实退出不假成功。
+if [ "$DRY_RUN" != "1" ]; then
+  for f in kctl.sh install.sh panel/menu.sh lib/common.sh lib/run.sh; do
+    [ -s "$SELF_DIR/$f" ] && bash -n "$SELF_DIR/$f" 2>/dev/null \
+      || { echo "install.sh: 源文件缺失或语法错误: $f，拒绝安装" >&2; exit "$ARGO_E_INTERNAL"; }
+  done
+fi
 for f in kctl.sh install.sh; do
-  run install -m 0755 "$SELF_DIR/$f" "$ARGO_PREFIX/$f"
+  run install -m 0755 "$SELF_DIR/$f" "$ARGO_PREFIX/$f" || { echo "install.sh: 拷贝 $f 失败" >&2; exit "$ARGO_E_INTERNAL"; }
 done
 for f in "$SELF_DIR"/lib/*.sh; do
-  run install -m 0644 "$f" "$ARGO_PREFIX/lib/$(basename "$f")"
+  run install -m 0644 "$f" "$ARGO_PREFIX/lib/$(basename "$f")" || { echo "install.sh: 拷贝 lib/$(basename "$f") 失败" >&2; exit "$ARGO_E_INTERNAL"; }
 done
-run install -m 0755 "$SELF_DIR/panel/menu.sh" "$ARGO_PREFIX/panel/menu.sh"
+run install -m 0755 "$SELF_DIR/panel/menu.sh" "$ARGO_PREFIX/panel/menu.sh" || { echo "install.sh: 拷贝 panel/menu.sh 失败" >&2; exit "$ARGO_E_INTERNAL"; }
 # 唯一构造 cloudflared 命令行的入口：systemd 的 ExecStart 指向它（静态单元，切模式不重写）
 run install -m 0755 "$SELF_DIR/lib/run.sh" "$ARGO_PREFIX/bin/argo-run"
 # 终端面板快捷方式（可选，失败不影响）
@@ -283,8 +303,9 @@ CONF
   else
     say "   保留已有 $ARGO_CONF"
   fi
-  # token 文件永不预置内容，只保证权限位
-  : >"$ARGO_TOKEN_ENV"
+  # token 文件只保证存在与权限位，绝不截断：更新时清空会让 named token
+  # 隧道重启即失效（旧数据迁移实锤）。
+  [ -f "$ARGO_TOKEN_ENV" ] || : >"$ARGO_TOKEN_ENV"
   chmod 0600 "$ARGO_TOKEN_ENV"
 else
   say "   [dry-run] mkdir -p $ARGO_ETC $ARGO_STATE/subscription; 写 $ARGO_CONF; touch $ARGO_TOKEN_ENV(0600)"
@@ -468,6 +489,17 @@ if [ "$DRY_RUN" != "1" ]; then
         "$ARGO_PREFIX/kctl.sh" tunnel restart --json >/dev/null 2>&1 \
         && say "   已启动隧道（MODE=$_mode_conf）" \
         || say "   warning: 启动隧道失败（MODE=$_mode_conf），用 kctl.sh tunnel start 重试"
+      # 命名隧道实例同样重启，否则旧进程继续跑旧代码/旧 cloudflared。
+      for _td in "$ARGO_ETC_BASE"/tunnels/*/; do
+        [ -d "$_td" ] || continue
+        _tn="${_td%/}"; _tn="${_tn##*/}"
+        _tm=$(ARGO_ETC_DIR="$ARGO_ETC_BASE" ARGO_STATE_DIR="$ARGO_STATE_BASE" \
+          bash -c '. "$1/lib/common.sh" >/dev/null 2>&1; argo_scope_apply "$2"; conf_get MODE ""' _ "$ARGO_PREFIX" "$_tn" 2>/dev/null)
+        [ -n "$_tm" ] || continue
+        ARGO_STATE_DIR="$ARGO_STATE_BASE" ARGO_ETC_DIR="$ARGO_ETC_BASE" \
+          "$ARGO_PREFIX/kctl.sh" tunnel restart --name "$_tn" --json >/dev/null 2>&1 \
+          && say "   已重启命名隧道 $_tn" || say "   warning: 命名隧道 $_tn 重启失败"
+      done
     else
       ARGO_STATE_DIR="$ARGO_STATE" "$ARGO_PREFIX/kctl.sh" status --json >/dev/null 2>&1 || true
       say "   已 enable $ARGO_UNIT；尚未配置 MODE（用 kctl.sh tunnel start --tunnel quick|named）"

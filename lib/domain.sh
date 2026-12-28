@@ -50,6 +50,10 @@ domain_probe() {
   [ -n "$d" ] || return 1
   command -v curl >/dev/null 2>&1 || return 0   # 没 curl 就不阻塞 start，交给 health 定时器
   code=$(curl -s -o /dev/null -w '%{http_code}' --max-time "$timeout" "https://$d$path" 2>/dev/null) || code="000"
+  # 失效代理变量会把探活打成 000 误判隧道死：直连再探一次。
+  if [ "$code" = "000" ]; then
+    code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' --max-time "$timeout" "https://$d$path" 2>/dev/null) || code="000"
+  fi
   ARGO_PROBE_CODE="$code"
   case "$code" in
     2*|3*|4*) return 0 ;;   # 4xx 说明隧道已通、只是源站应用回了 4xx
