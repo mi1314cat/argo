@@ -263,6 +263,11 @@ kernel_native_apply() {
   msg=$(jget "$out" message)
   [ -n "$msg" ] || msg=$(jget "$out" error)
   case "$msg" in '{'*) msg="" ;; esac  # xcore error 是对象，jget 展不开时别把 JSON 当文案
+  if [ "$rc" = "4" ] || printf '%s' "$out" | grep -q '"code"[[:space:]]*:[[:space:]]*"NODE_NOT_FOUND"'; then
+    ATTACH_ERR_CODE="NODE_NOT_FOUND"
+    ATTACH_ERR_MESSAGE="${msg:-${project} 节点不存在: $node}"
+    return 1
+  fi
   if printf '%s' "$out" | grep -q '"unsupported"[[:space:]]*:[[:space:]]*true' \
      || printf '%s' "$out" | grep -q '"code"[[:space:]]*:[[:space:]]*"UNSUPPORTED"'; then
     ATTACH_ERR_CODE="UNSUPPORTED"
@@ -501,9 +506,14 @@ attach_sync_pending() {
     SYNC_ATTACH_ATTEMPTED=$((SYNC_ATTACH_ATTEMPTED + 1))
     node_attach_apply "$p" "$n" "$domain" "$domain" "${pt:-$ARGO_DEF_ATTACH_PORT}"
     rc=$?
-    if [ "$rc" != "0" ] && [ "$rc" = "4" ]; then
-      # 节点已删：清悬空 link，不堵整链
+    if [ "$rc" != "0" ] && { [ "$rc" = "4" ] || [ "${ATTACH_ERR_CODE:-}" = "NODE_NOT_FOUND" ]; }; then
+      # 节点已删：清悬空 attachment+link，不堵整链（rc 经原生 CLI 映射为 1，
+      # 必须认 NODE_NOT_FOUND 错误码，只认 rc=4 永远清不掉）
       grep -v "^$n	$p	" "$ARGO_ATTACH_FILE" > "$ARGO_ATTACH_FILE.tmp" 2>/dev/null && mv "$ARGO_ATTACH_FILE.tmp" "$ARGO_ATTACH_FILE"
+      links_del "${p}:${n}" "$ARGO_TUNNEL_NAME" >/dev/null 2>&1 || true
+      links_materialize >/dev/null 2>&1 || true
+      journal_add "node_attach_pruned" "NODE_NOT_FOUND" "pruned dangling attachment" \
+        "" "$domain" "\"node\":$(jstr "$n"),\"project\":$(jstr "$p")"
       continue
     fi
     if [ "$rc" != "0" ]; then

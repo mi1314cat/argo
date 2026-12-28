@@ -394,10 +394,11 @@ run ln -sf "$ARGO_PREFIX/panel/menu.sh" "$ARGO_BIN_DIR/argo"
 step "4/6 写配置与目录"
 if [ "$DRY_RUN" != "1" ]; then
   mkdir -p "$ARGO_ETC" "$ARGO_STATE/subscription" || exit "$ARGO_E_INTERNAL"
-  # 统一根权限：catmi 与项目根 0750，etc/state 0750，凭据 0600
+  # 统一根权限：catmi 0751（o+x 穿透不可列目录，其它项目服务用户如 xcore
+  # 需穿过它读自己的目录；0750 会掐死 xray landing），项目根/etc/state 0750
   if [ "$ARGO_PREFIX" = "$CATMI_ROOT/argo" ]; then
     mkdir -p "$CATMI_ROOT" 2>/dev/null || true
-    chmod 0750 "$CATMI_ROOT" 2>/dev/null || true
+    chmod 0751 "$CATMI_ROOT" 2>/dev/null || true
   fi
   chmod 0750 "$ARGO_PREFIX" "$ARGO_ETC" "$ARGO_STATE" 2>/dev/null || true
   chmod 0750 "$ARGO_ETC_BASE" "$ARGO_STATE_BASE" 2>/dev/null || true
