@@ -201,6 +201,33 @@ login_cert_meta() {
   return 0
 }
 
+# 解析授权 zone 的域名（如 casmi.dpdns.org）：cert 里只有 zoneID，
+# 用 cert 内 apiToken 查 Cloudflare API（token 只在函数内用、不打印/不落盘），
+# 结果缓存到状态目录。供面板显示与子域名自动拼接（只填前缀即可）。
+LOGIN_ZONE_NAME=""
+login_zone_name() {
+  local cert="${1:-$ARGO_LOGIN_CERT_DEFAULT}" cache tok data zid api resp name
+  LOGIN_ZONE_NAME=""
+  cache="$ARGO_STATE_BASE/zone_name"
+  login_cert_meta "$cert" 2>/dev/null || return 1
+  zid="$LOGIN_CERT_ZONE"
+  if [ -s "$cache" ]; then
+    local c_id c_name
+    c_id=$(sed -n '1p' "$cache"); c_name=$(sed -n '2p' "$cache")
+    if [ "$c_id" = "$zid" ] && [ -n "$c_name" ]; then LOGIN_ZONE_NAME="$c_name"; return 0; fi
+  fi
+  tok=$(awk '/BEGIN ARGO TUNNEL TOKEN/{f=1;next} /END ARGO TUNNEL TOKEN/{f=0} f{print}' "$cert" 2>/dev/null | tr -d '\r\n')
+  data=$(printf '%s' "$tok" | base64 -d 2>/dev/null | tr -d '\r\n')
+  api=$(printf '%s' "$data" | sed -n 's/.*"apiToken"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+  [ -n "$api" ] || return 1
+  resp=$(curl -fsS --connect-timeout 3 -m 6 -H "Authorization: Bearer $api" "https://api.cloudflare.com/client/v4/zones/$zid" 2>/dev/null) || return 1
+  name=$(printf '%s' "$resp" | tr ',' '\n' | sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+  [ -n "$name" ] || return 1
+  LOGIN_ZONE_NAME="$name"
+  mkdir -p "$ARGO_STATE_BASE" 2>/dev/null && printf '%s\n%s\n' "$zid" "$name" > "$cache" 2>/dev/null && chmod 600 "$cache" 2>/dev/null
+  return 0
+}
+
 # 证书是否是本次授权写出的（避免把上一轮旧 cert 当成本轮成功）
 login_cert_fresh() {
   local cert="${1:-}" since="${2:-0}" mt=0
@@ -678,10 +705,11 @@ login_data_json() {
     left=$((LOGIN_EXPIRES_EPOCH - $(argo_now)))
     [ "$left" -gt 0 ] || left=0
   fi
-  printf '{"state":%s,"url":%s,"cert":%s,"account":%s,"zone":%s,"reason":%s,"message":%s,"started_at":%s,"expires_at":%s,"expires_in":%s,"timeout_s":%s,"pid":%s,"validated":%s}' \
+  [ "$LOGIN_STATE" = "done" ] && { login_zone_name "$cert" 2>/dev/null || true; }
+  printf '{"state":%s,"url":%s,"cert":%s,"account":%s,"zone":%s,"zone_name":%s,"reason":%s,"message":%s,"started_at":%s,"expires_at":%s,"expires_in":%s,"timeout_s":%s,"pid":%s,"validated":%s}' \
     "$(jstr "${LOGIN_STATE:-none}")" "$(jstr_or_null "$LOGIN_URL")" \
     "$(jstr_or_null "$cert")" "$(jstr_or_null "$LOGIN_ACCOUNT")" \
-    "$(jstr_or_null "$LOGIN_ZONE")" "$(jstr_or_null "$LOGIN_REASON")" \
+    "$(jstr_or_null "$LOGIN_ZONE")" "$(jstr_or_null "$LOGIN_ZONE_NAME")" "$(jstr_or_null "$LOGIN_REASON")" \
     "$(jstr_or_null "$LOGIN_MESSAGE")" "$(jstr_or_null "$LOGIN_STARTED_AT")" \
     "$(jstr_or_null "$LOGIN_EXPIRES_AT")" "$(jnum "$left")" \
     "$(jnum "$LOGIN_TIMEOUT_S")" "$(jnum "$LOGIN_PID")" "$(jbool "$LOGIN_VALIDATED")"
@@ -714,6 +742,11 @@ tunnel_create_local() {
     return 2
   fi
   acct="$LOGIN_CERT_ACCOUNT"; zone="$LOGIN_CERT_ZONE"
+  # 子域名自动拼接：只填前缀（如 app）时自动补授权 zone 域名 → app.<zone>
+  case "$host" in
+    *.*) ;;
+    *) if login_zone_name "$cert"; then host="$host.$LOGIN_ZONE_NAME"; fi ;;
+  esac
 
   op="${op:-$(conf_get ORIGIN_PORT "$(conf_get PORT "$ARGO_DEF_PORT")")}"
   argo_valid_port "$op" || {

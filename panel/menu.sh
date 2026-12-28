@@ -321,7 +321,7 @@ header() {
   j=$(kc status --name "$CUR")
   lj=$(kc tunnel login --status)
   lstate=$(jget "$lj" state); [ -n "$lstate" ] || lstate="none"
-  lzone=$(jget "$lj" zone)
+  lzone=$(jget "$lj" zone_name); [ -n "$lzone" ] || lzone=$(jget "$lj" zone)
 
   running=$(jget_bool "$j" running)
   mode=$(jget "$j" mode); [ -n "$mode" ] || mode="-"
@@ -630,7 +630,7 @@ new_named_cert() {
   caps=$(kc capabilities)
   if ! need_cap "$caps" tunnel.create "新建命名隧道"; then pause; return 1; fi
 
-  zone=$(jget "$(kc tunnel login --status)" zone)
+  zone=$(jget "$(kc tunnel login --status)" zone_name)
   [ -n "$zone" ] && printf '账号 zone: %s\n' "$zone"
 
   mapfile -t hosts < <(known_hosts)
@@ -649,10 +649,11 @@ new_named_cert() {
         break
       fi
     fi
-    host_pick=$(ask "hostname（如 tun.example.com${zone:+，可拼 .$zone}）")
+    host_pick=$(ask "hostname（只填子域名前缀自动补 .$zone，如 tun；也可填完整域名）")
     [ -n "$host_pick" ] || { printf '%shostname 不能为空%s\n' "$C_R" "$C_RESET"; continue; }
     break
   done
+  case "$host_pick" in *.*) ;; *) [ -n "$zone" ] && host_pick="$host_pick.$zone" ;; esac
   printf '\n将使用 hostname: %s%s%s\n' "$C_C" "$host_pick" "$C_RESET"
 
   name=$(ask "隧道名（字母数字._-，≤32；默认随机）" "$(rand_name)")

@@ -580,7 +580,7 @@ cmd_tunnel() {
       [ -n "$ARGO_NAME" ] || die_arg "tunnel create 需要 --name <t>" '{"field":"name"}'
       scope_for_name "$ARGO_NAME"
       [ -n "$CREATE_HOSTNAME" ] || die_arg "tunnel create 需要 --hostname <h>" '{"field":"hostname"}'
-      domain_valid "$CREATE_HOSTNAME" || die_arg "--hostname 必须是合法域名（例如 app.example.com）" \
+      { domain_valid "$CREATE_HOSTNAME" || printf '%s' "$CREATE_HOSTNAME" | grep -qE '^[A-Za-z0-9][A-Za-z0-9-]*$'; } || die_arg "--hostname 必须是合法域名或子域名前缀（例如 app.example.com 或 app，自动补 zone 域名）" \
         "{\"field\":\"hostname\",\"value\":$(jstr "$CREATE_HOSTNAME")}"
       if [ -n "$CREATE_ORIGIN_PORT" ]; then
         argo_valid_port "$CREATE_ORIGIN_PORT" || die_arg "--origin-port 必须是 1-65535 的整数" \
